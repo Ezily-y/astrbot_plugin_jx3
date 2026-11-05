@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .sqlite import AsyncSQLiteDB
+from .session_scope import SessionScope
 
 
 class ServerBindingService:
@@ -10,8 +11,9 @@ class ServerBindingService:
 
     ALL_SERVERS_KEYWORD = "全区"
 
-    def __init__(self, sqlite: AsyncSQLiteDB, seed_path: Path):
+    def __init__(self, sqlite: AsyncSQLiteDB, seed_path: Path, scope: SessionScope | None = None):
         self.sql = sqlite
+        self.scope = scope or SessionScope(sqlite)
         self.seed_path = seed_path
         self._remote_servers: set[str] = set()
         self._standard_servers: set[str] = set()
@@ -162,15 +164,21 @@ class ServerBindingService:
         return self.resolve_server(value)
 
     async def get_binding(self, session_id: str) -> str:
+        session_id = self.scope.key(session_id)
         row = await self.sql.select_one(
             "session_server_bindings",
             "session_id=?",
             (session_id,),
         )
+        if row is None and not self.scope.isolated:
+            row = await self.sql.fetch_one(
+                "SELECT server FROM session_server_bindings WHERE session_id<>? ORDER BY session_id LIMIT 1",
+                (self.scope.SHARED,),
+            )
         return self._clean(row.get("server")) if row else ""
 
     async def set_binding(self, session_id: str, server: str):
-        session_id = self._clean(session_id)
+        session_id = self.scope.key(session_id)
         server = self.resolve_server(server)
         if not session_id:
             raise ValueError("会话 ID 不能为空")
@@ -190,6 +198,15 @@ class ServerBindingService:
         await self._reload_cache()
 
     async def delete_binding(self, session_id: str):
+        if not self.scope.isolated:
+            # An empty shared row also suppresses fallback to historical bindings.
+            await self.sql.execute(
+                "INSERT INTO session_server_bindings (session_id, server) VALUES (?, '') "
+                "ON CONFLICT(session_id) DO UPDATE SET server=''",
+                (self.scope.key(session_id),),
+            )
+            await self._reload_cache()
+            return
         await self.sql.delete(
             "session_server_bindings",
             "session_id=?",
@@ -198,6 +215,9 @@ class ServerBindingService:
         await self._reload_cache()
 
     async def list_bindings(self) -> list[dict[str, str]]:
+        if not self.scope.isolated:
+            server = await self.get_binding(self.scope.SHARED)
+            return [{"session_id": self.scope.SHARED, "server": server}] if server else []
         rows = await self.sql.fetch_all(
             "SELECT session_id, server FROM session_server_bindings "
             "ORDER BY session_id"
@@ -207,7 +227,7 @@ class ServerBindingService:
                 "session_id": self._clean(row.get("session_id")),
                 "server": self._clean(row.get("server")),
             }
-            for row in rows
+            for row in rows if row["session_id"] != self.scope.SHARED
         ]
 
     async def set_aliases(self, server: str, aliases: Iterable[str]):

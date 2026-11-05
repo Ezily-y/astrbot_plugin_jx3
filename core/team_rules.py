@@ -5,6 +5,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from .team import TeamNotFoundError
+from .session_scope import SessionScope
 
 if TYPE_CHECKING:
     from .kungfu_alias import KungfuAliasService
@@ -18,8 +19,9 @@ class TeamRuleService:
     ROLE_TYPES = {"T", "HEALER", "DPS", "BOSS"}
     CAPACITIES = {10, 25}
 
-    def __init__(self, sqlite: AsyncSQLiteDB, kungfu_alias: KungfuAliasService):
+    def __init__(self, sqlite: AsyncSQLiteDB, kungfu_alias: KungfuAliasService, scope: SessionScope | None = None):
         self.sql = sqlite
+        self.scope = scope or SessionScope(sqlite)
         self.kungfu_alias = kungfu_alias
         self.write_lock = asyncio.Lock()
 
@@ -157,6 +159,7 @@ class TeamRuleService:
         team_id: Any,
     ) -> tuple[int, int]:
         normalized_team_id = self._positive_id(team_id, "团队编号")
+        session_id = await self.scope.owner("raid_teams", normalized_team_id, session_id)
         team = await self.sql.fetch_one(
             "SELECT id, capacity FROM raid_teams WHERE id=? AND session_id=?",
             (normalized_team_id, session_id),
@@ -166,6 +169,18 @@ class TeamRuleService:
         return normalized_team_id, int(team["capacity"])
 
     async def _ensure_default_profile(self, session_id: str, capacity: int) -> int:
+        session_id = self.scope.key(session_id)
+        existing = await self._profile(session_id, capacity, 0)
+        if existing:
+            return int(existing["id"])
+        original = None
+        if not self.scope.isolated:
+            original = await self.sql.fetch_one(
+                "SELECT p.id FROM raid_team_rule_profiles p "
+                "WHERE p.capacity=? AND p.team_id=0 AND p.session_id<>? "
+                "ORDER BY EXISTS(SELECT 1 FROM raid_team_rules r WHERE r.profile_id=p.id) DESC, p.id LIMIT 1",
+                (capacity, session_id),
+            )
         await self.sql.execute(
             """
             INSERT OR IGNORE INTO raid_team_rule_profiles
@@ -183,6 +198,12 @@ class TeamRuleService:
         )
         if not profile:
             raise RuntimeError("默认团队规则配置创建失败")
+        if original:
+            await self.sql.execute(
+                "INSERT INTO raid_team_rules (profile_id, rule_type, target_value, min_count, max_count) "
+                "SELECT ?, rule_type, target_value, min_count, max_count FROM raid_team_rules WHERE profile_id=?",
+                (int(profile["id"]), int(original["id"])),
+            )
         return int(profile["id"])
 
     async def ensure_session_defaults(self, session_id: Any):
@@ -198,7 +219,8 @@ class TeamRuleService:
             ORDER BY session_id
             """
         )
-        return [str(row["session_id"]) for row in rows]
+        return [str(row["session_id"]) for row in rows
+                if not self.scope.isolated or row["session_id"] != self.scope.SHARED]
 
     async def _profile(
         self,
@@ -206,6 +228,8 @@ class TeamRuleService:
         capacity: int,
         team_id: int,
     ) -> dict[str, Any] | None:
+        session_id = (await self.scope.owner("raid_teams", team_id, session_id)
+                      if team_id else self.scope.key(session_id))
         return await self.sql.fetch_one(
             """
             SELECT id, session_id, capacity, team_id
@@ -249,7 +273,7 @@ class TeamRuleService:
         capacity: Any = 25,
         team_id: Any = 0,
     ) -> dict[str, Any]:
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", int(team_id or 0), session_id)
         normalized_team_id = int(team_id or 0)
         if normalized_team_id:
             normalized_team_id, normalized_capacity = await self._team_scope(
@@ -378,7 +402,7 @@ class TeamRuleService:
         max_count: Any,
         rule_id: Any = 0,
     ) -> dict[str, Any]:
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", int(team_id or 0), session_id)
         normalized_team_id = int(team_id or 0)
         inherited_profile = False
         if normalized_team_id:
@@ -564,7 +588,7 @@ class TeamRuleService:
         session_id: Any,
         team_id: Any,
     ) -> dict[str, Any]:
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", int(team_id or 0), session_id)
         normalized_team_id, capacity = await self._team_scope(
             normalized_session,
             team_id,

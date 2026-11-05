@@ -9,6 +9,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 
 from .core.bilei_data import BiLeidata
 from .core.cache import CacheService
+from .core.capabilities import CapabilityCatalog
 from .core.event_push import EventPushService
 from .core.fun_basic import load_as_base64
 from .core.jx3api_data import JX3APIService
@@ -17,11 +18,13 @@ from .core.kungfu_alias import KungfuAliasService
 from .core.message import MessageBuilder
 from .core.server_binding import ServerBindingService
 from .core.session_control import SessionControlService
+from .core.session_scope import SessionScope
 from .core.sqlite import AsyncSQLiteDB
 from .core.team import TeamService
 from .core.team_blacklist import TeamBlacklistService
 from .core.team_manager import TeamManager
 from .core.team_rules import TeamRuleService
+from .core.template import load_template
 from .core.webui import WebUIService
 
 PLUGIN_NAME = "astrbot_plugin_jx3"
@@ -31,8 +34,8 @@ PLUGIN_NAME = "astrbot_plugin_jx3"
     "astrbot_plugin_jx3",
     "fxdyz",
     "聚合剑网三游戏数据，提供查询、团队管理、图片渲染、本地避雷和实时事件推送。",
-    "3.5.4",
-    "https://github.com/qsc20001102/astrbot_plugin_jx3",
+    "3.5.5",
+    "https://github.com/Ezily-y/astrbot_plugin_jx3",
 )
 class Jx3ApiPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -61,6 +64,7 @@ class Jx3ApiPlugin(Star):
 
         # 声明指令集
         self.command_map = {}
+        self.capabilities = None
 
         logger.info("jx3api插件初始化完成")
 
@@ -95,11 +99,28 @@ class Jx3ApiPlugin(Star):
 
         # 指令集
         self.ini_command_map()
+        self.capabilities = CapabilityCatalog(await load_template("helps.html"), self.command_map)
 
         logger.info("jx3api 异步插件初始化完成")
 
+    @filter.on_llm_request()
+    async def inject_capabilities(self, event: AstrMessageEvent, req):
+        """Describe actual plugin capabilities without executing or replying."""
+        if (self.capabilities is None or event.is_stopped()
+                or not self.session_control.is_allowed(event.unified_msg_origin)):
+            return
+        system_prompt = req.system_prompt or ""
+        if CapabilityCatalog.MARKER in system_prompt:
+            return
+        req.system_prompt = system_prompt + "\n" + self.capabilities.prompt(
+            event.get_message_str(), self.conf
+        )
+
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""
+
+        if self.jx3cmd:
+            await self.jx3cmd.local_renderer.close()
 
         if self.cache:
             await self.cache.stop()
@@ -165,13 +186,14 @@ class Jx3ApiPlugin(Star):
         """构造所有类"""
         # 数据库实例化
         self.local_sql_db = AsyncSQLiteDB(str(self.local_data_path))
+        self.session_scope = SessionScope(self.local_sql_db, self.conf)
         self.cache = CacheService(
             self.local_sql_db,
             self.cache_image_dir,
             (self.plugin_temp_dir,),
         )
         # 剑网三功能实例化
-        self.bilei = BiLeidata(self.local_sql_db)
+        self.bilei = BiLeidata(self.local_sql_db, self.session_scope)
         self.jx3api = JX3APIService(self.conf, self.local_sql_db, self.cache)
         self.jx3box = JX3BOXService(self.conf, self.local_sql_db, self.local_sql_db)
         self.kungfu_alias = KungfuAliasService(
@@ -181,13 +203,15 @@ class Jx3ApiPlugin(Star):
         self.server_binding = ServerBindingService(
             self.local_sql_db,
             self.server_alias_seed_path,
+            self.session_scope,
         )
         self.session_control = SessionControlService(self.local_sql_db)
-        self.team_rules = TeamRuleService(self.local_sql_db, self.kungfu_alias)
+        self.team_rules = TeamRuleService(self.local_sql_db, self.kungfu_alias, self.session_scope)
         self.team = TeamService(
             self.local_sql_db,
             self.kungfu_alias,
             self.team_rules,
+            self.session_scope,
         )
         team_config = self.conf.get("team_management", {})
         self.team_blacklist = TeamBlacklistService(
@@ -369,6 +393,9 @@ class Jx3ApiPlugin(Star):
             "报名": self.jx3cmd.team_signup,
             "取消报名": self.jx3cmd.team_cancel_signup,
             "查看团队": self.jx3cmd.team_view,
+            "聚焦团队": self.jx3cmd.team_focus,
+            "团队聚焦": self.jx3cmd.team_focus,
+            "团队列表": self.jx3cmd.team_list,
             "团队黑本": self.jx3cmd.team_blacklist,
             "修改报名": self.jx3cmd.team_update_member,
             "交换位置": self.jx3cmd.team_swap_slots,
@@ -483,6 +510,26 @@ class Jx3ApiPlugin(Star):
 
         return prepared
 
+    @staticmethod
+    def _prepare_team_args(handler, args: list[str]) -> list[str]:
+        """Insert an omitted team ID before existing type/alias conversion."""
+        name = getattr(handler, "__name__", "")
+        if name == "team_swap_slots" and len(args) == 2:
+            return ["0", *args]
+        if name == "team_cancel_signup" and len(args) == 1:
+            return ["0", *args]
+        if name == "team_signup" and (len(args) == 2 or (len(args) == 3 and args[-1] == "老板")):
+            return ["0", *args]
+        if name == "team_update_member" and (len(args) == 3 or (len(args) == 4 and args[-1] == "老板")):
+            return ["0", *args]
+        if name not in {"team_signup", "team_cancel_signup", "team_update_member"} or not args:
+            return args
+        try:
+            int(args[0])
+        except ValueError:
+            return ["0", *args]
+        return args
+
     def _prepare_kungfu_args(self, handler, args: list[str]) -> list[str]:
         """Resolve the kungfu parameter through the global alias catalog.
 
@@ -590,6 +637,7 @@ class Jx3ApiPlugin(Star):
         command_token = None
         try:
             args = await self._prepare_server_args(handler, event, args)
+            args = self._prepare_team_args(handler, args)
             args = self._prepare_kungfu_args(handler, args)
             command_token = self.cache.enter_command(cmd, args)
             ret = await self._call_with_auto_args(handler, event, args)

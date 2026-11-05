@@ -331,6 +331,7 @@ class EventPushService:
         self.config = config
         self.sql = sqlite
         self.server_binding = server_binding
+        self.scope = server_binding.scope
         self.session_control = session_control
         self.url = str(config.get("jx3api_wss", "") or DEFAULT_WSS_URL).strip()
         self.token = str(config.get("jx3api_wss_token", "") or "").strip()
@@ -380,6 +381,15 @@ class EventPushService:
 
         # 旧轮询推送状态不再使用，按迁移要求清理。
         await self.sql.execute("DROP TABLE IF EXISTS tuishong")
+        if not self.scope.isolated:
+            columns = ", ".join(["enabled", *(self._action_column(a) for a in EVENT_ACTIONS)])
+            await self.sql.execute(
+                f"INSERT OR IGNORE INTO event_push_subscriptions (session_id, {columns}) "
+                f"SELECT ?, {columns} FROM event_push_subscriptions WHERE session_id<>? "
+                "ORDER BY updated_at DESC, session_id LIMIT 1",
+                (self.scope.SHARED, self.scope.SHARED),
+            )
+            await self._ensure_session(self.scope.SHARED)
 
     async def stop(self):
         self._stopping.set()
@@ -542,6 +552,20 @@ class EventPushService:
 
     async def _enabled_sessions(self, action: int) -> list[tuple[str, str]]:
         column = self._action_column(action)
+        if not self.scope.isolated:
+            shared = await self.sql.select_one(
+                "event_push_subscriptions", "session_id=?", (self.scope.SHARED,)
+            )
+            if not shared or shared.get("enabled") != 1 or shared.get(column) != 1:
+                return []
+            rows = await self.sql.fetch_all(
+                "SELECT session_id FROM event_push_subscriptions "
+                "WHERE enabled=1 AND session_id<>?", (self.scope.SHARED,)
+            )
+            return [
+                (str(row["session_id"]), await self.server_binding.get_binding(row["session_id"]))
+                for row in rows if self.session_control.is_allowed(row["session_id"])
+            ]
         rows = await self.sql.fetch_all(
             f"SELECT subscriptions.session_id, "
             f"COALESCE(bindings.server, '') AS server "
@@ -549,7 +573,8 @@ class EventPushService:
             f"LEFT JOIN session_server_bindings AS bindings "
             f"ON bindings.session_id=subscriptions.session_id "
             f"WHERE subscriptions.enabled=1 "
-            f"AND subscriptions.{column}=1"
+            f"AND subscriptions.{column}=1 AND subscriptions.session_id<>?",
+            (self.scope.SHARED,),
         )
         return [
             (str(row["session_id"]), str(row.get("server") or "").strip())
@@ -561,6 +586,11 @@ class EventPushService:
         rows = await self.sql.fetch_all(
             "SELECT * FROM event_push_subscriptions ORDER BY session_id"
         )
+        shared = next((row for row in rows if row["session_id"] == self.scope.SHARED), None)
+        if not self.scope.isolated and shared:
+            for row in rows:
+                row.update({self._action_column(a): shared.get(self._action_column(a), 0) for a in EVENT_ACTIONS})
+                row["enabled"] = int(row.get("enabled") == 1 and shared.get("enabled") == 1)
         return [
             {
                 "session_id": str(row["session_id"]),
@@ -571,7 +601,7 @@ class EventPushService:
                     if row.get(self._action_column(action)) == 1
                 ],
             }
-            for row in rows
+            for row in rows if row["session_id"] != self.scope.SHARED
         ]
 
     async def save_subscription(
@@ -631,6 +661,11 @@ class EventPushService:
             )
             if not affected:
                 raise ValueError("该会话推送配置已不存在，请刷新页面后重新添加")
+        if not self.scope.isolated:
+            await self._ensure_session(self.scope.SHARED)
+            await self.sql.update(
+                "event_push_subscriptions", data, "session_id=?", (self.scope.SHARED,)
+            )
 
     async def delete_subscription(self, session_id: Any):
         if not isinstance(session_id, str) or not session_id.strip():
@@ -649,6 +684,8 @@ class EventPushService:
         first = first.strip().lower()
         second = second.strip().lower()
         await self._ensure_session(session_id)
+        destination = session_id
+        session_id = self.scope.key(session_id)
 
         if first in {"列表", "list"}:
             return self._event_list_text()
@@ -660,6 +697,10 @@ class EventPushService:
 
         if not second and first in enable_words | disable_words:
             enabled = first in enable_words
+            if enabled and not self.scope.isolated:
+                await self.sql.update(
+                    "event_push_subscriptions", {"enabled": 1}, "session_id=?", (destination,)
+                )
             await self.sql.update(
                 "event_push_subscriptions",
                 {"enabled": int(enabled), "updated_at": self._now_text()},

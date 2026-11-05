@@ -1,5 +1,6 @@
 const bridge = window.AstrBotPluginPage;
 const state = {
+  session_isolation: true,
   bindings: [],
   subscriptions: [],
   aliases: [],
@@ -902,7 +903,7 @@ function renderTeamRuleScopeOptions() {
     { value: "default:10", label: "会话默认 · 10 人" },
     { value: "default:25", label: "会话默认 · 25 人" },
     ...state.teams
-      .filter((team) => team.session_id === sessionId)
+      .filter((team) => !state.session_isolation || team.session_id === sessionId)
       .map((team) => ({
         value: `team:${team.id}`,
         label: `团队 #${team.id} ${team.name} · ${team.capacity} 人`,
@@ -1117,7 +1118,7 @@ async function runTeamAction(endpoint, payload, successMessage) {
 
 function renderTeams() {
   const filter = byId("team-session-filter").value.trim();
-  const teams = state.teams.filter((team) => !filter || team.session_id.includes(filter));
+  const teams = state.teams.filter((team) => !state.session_isolation || !filter || team.session_id.includes(filter));
   const list = byId("team-list");
   if (!teams.length) {
     const empty = document.createElement("div");
@@ -1143,9 +1144,18 @@ function renderTeams() {
     status.className = `state ${team.registration_open ? "state--on" : "state--off"}`;
     status.textContent = team.registration_open ? "报名中" : "未开放";
     title.append(heading, status);
+    const focus = document.createElement("button");
+    focus.type = "button";
+    focus.className = "secondary";
+    focus.textContent = team.focused ? "已聚焦" : "聚焦此团";
+    focus.disabled = Boolean(team.focused);
+    focus.addEventListener("click", () => runTeamAction("teams/focus", {
+      session_id: team.session_id, team_id: team.id,
+    }, "团队已聚焦"));
+    title.append(focus);
     const meta = document.createElement("p");
     meta.className = "team-card__meta";
-    meta.textContent = `${team.session_id}｜${team.member_count}/${team.capacity} 人｜老板 ${team.boss_count} 人｜创建于 ${team.created_at}`;
+    meta.textContent = `${state.session_isolation ? "" : "跨会话共享｜来源："}${team.session_id}｜${team.member_count}/${team.capacity} 人｜老板 ${team.boss_count} 人｜创建于 ${team.created_at}`;
     headingWrap.append(title, meta);
 
     const actions = document.createElement("div");

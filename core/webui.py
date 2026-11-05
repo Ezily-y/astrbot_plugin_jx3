@@ -106,6 +106,7 @@ class WebUIService:
             ("cache/item/clear", self.clear_cache_item, ["POST"], "清理单项缓存"),
             ("cache/clear", self.clear_cache, ["POST"], "清理查询缓存"),
             ("teams/create", self.create_team, ["POST"], "创建团队"),
+            ("teams/focus", self.focus_team, ["POST"], "聚焦团队"),
             (
                 "teams/registration",
                 self.set_team_registration,
@@ -195,6 +196,7 @@ class WebUIService:
                 "token_stats": token_stats,
                 "cache": cache,
                 "teams": teams,
+                "session_isolation": self.team.scope.isolated,
                 "team_kungfu_icons": {
                     kungfu: self.team_kungfu_icons[kungfu]
                     for kungfu in {
@@ -409,6 +411,14 @@ class WebUIService:
         """
         teams = await self.team.list_teams(session_id)
         return json_response({"team_not_found": True, "teams": teams})
+
+    async def focus_team(self):
+        try:
+            payload = await self._json_payload()
+            team = await self.team.focus_team(payload.get("session_id"), payload.get("team_id"))
+        except (TeamNotFoundError, ValueError) as exc:
+            return error_response(str(exc))
+        return json_response({"saved": True, "team": team})
 
     async def create_team(self):
         """Create a team from the authenticated plugin management page."""

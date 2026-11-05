@@ -53,6 +53,12 @@
     "default": true,
     "hint": "验证 JX3API、JX3BOX 和事件推送连接的 TLS 证书。建议保持开启；仅在受信任的调试环境中临时关闭。"
   },
+  "session_isolation": {
+    "description": "启用会话数据隔离",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后整个插件共享团队、聚焦、报名、默认限制、避雷和区服绑定，以及事件订阅配置。原有记录不迁移、不覆盖；消息收件会话和访问权限仍按实际会话处理。保存后重载插件生效。"
+  },
   "team_management": {
     "description": "团队管理",
     "type": "object",

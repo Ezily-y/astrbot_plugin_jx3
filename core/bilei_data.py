@@ -9,6 +9,7 @@ from typing import Any, Dict
 from astrbot.api import logger
 
 from .sqlite import AsyncSQLiteDB
+from .session_scope import SessionScope
 from .fun_basic import load_template
 
 
@@ -17,9 +18,10 @@ class BiLeidata:
 
     LEGACY_SESSION_ID = "__legacy_public__"
 
-    def __init__(self, sqlite:AsyncSQLiteDB):
+    def __init__(self, sqlite:AsyncSQLiteDB, scope: SessionScope | None = None):
         # 引用sqlite
         self._sql_db = sqlite
+        self.scope = scope or SessionScope(sqlite)
 
     async def initialize(self):
         """创建避雷表，并把升级前的数据迁移到历史公共数据区。"""
@@ -203,10 +205,10 @@ class BiLeidata:
                 """
                 SELECT id, name, text, time, user
                 FROM bilei
-                WHERE session_id=?
+                WHERE (session_id=? OR ?=0) AND session_id<>?
                 ORDER BY id
                 """,
-                (session_id,),
+                (session_id, int(self.scope.isolated), self.LEGACY_SESSION_ID),
             )
         except FileNotFoundError as e:
             logger.error(f"查看避雷失败: {e}")
@@ -247,10 +249,10 @@ class BiLeidata:
                 """
                 SELECT id, name, text, time, user
                 FROM bilei
-                WHERE session_id=? AND name LIKE ?
+                WHERE (session_id=? OR ?=0) AND session_id<>? AND name LIKE ?
                 ORDER BY id
                 """,
-                (session_id, like_name),
+                (session_id, int(self.scope.isolated), self.LEGACY_SESSION_ID, like_name),
             )
         except FileNotFoundError as e:
             logger.error(f"查询避雷失败: {e}")
@@ -340,6 +342,10 @@ class BiLeidata:
         """避雷删除 ID"""
         return_data = self._init_return_data()
         session_id = self._normalize_session_id(session_id)
+        session_id = await self.scope.owner("bilei", id, session_id)
+        if session_id == self.LEGACY_SESSION_ID:
+            return_data["msg"] = "历史公共记录请先在管理页迁移"
+            return return_data
         
         data = await self._sql_db.select_one(
                 "bilei",

@@ -6,7 +6,7 @@
     <header class="team-image-header">
         <div>
             <span class="team-image-eyebrow">团队管理</span>
-            <h1>当前会话团队</h1>
+            <h1>团队列表</h1>
             <p>共 {{ teams|length }} 个团队</p>
         </div>
     </header>
@@ -18,6 +18,7 @@
             <div class="team-summary-main">
                 <div class="team-summary-title">
                     <strong>#{{ team.id }} {{ team.name }}</strong>
+                    {% if team.focused %}<span class="team-status team-status--open">已聚焦</span>{% endif %}
                     <span class="team-status team-status--{{ 'open' if team.registration_open else 'closed' }}">
                         {{ '报名中' if team.registration_open else '未开放' }}
                     </span>
@@ -32,7 +33,7 @@
         {% endfor %}
     </section>
     {% else %}
-    <div class="team-empty-state">当前会话暂无团队</div>
+    <div class="team-empty-state">当前暂无团队</div>
     {% endif %}
     {% else %}
     <header class="team-image-header team-image-header--detail">

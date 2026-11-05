@@ -26,6 +26,47 @@ class TeamManager:
         self.team_blacklist = team_blacklist
         self.config = config if isinstance(config, dict) else {}
 
+    async def _selected_team_id(self, event: AstrMessageEvent, team_id: int) -> int:
+        if team_id < 0:
+            raise ValueError("团队编号必须是正整数")
+        return team_id if team_id > 0 else await self.team.focused_team_id(event.unified_msg_origin)
+
+    async def _focus_required(self, event: AstrMessageEvent) -> dict[str, Any]:
+        teams = await self.team.list_teams(event.unified_msg_origin)
+        if not teams:
+            return self._result("当前暂无团队，请先开团。", False)
+        return self._result(
+            "当前有多个团队，请先发送“聚焦团队 编号”，或继续在指令中指定团队编号。\n"
+            + self._format_team_list(teams), False,
+        )
+
+    async def focus(self, event: AstrMessageEvent, team_id: int = 0) -> dict[str, Any]:
+        if team_id <= 0:
+            selected = await self.team.focused_team_id(event.unified_msg_origin)
+            if not selected:
+                return await self._focus_required(event)
+            team = await self.team.get_team(event.unified_msg_origin, selected)
+            return self._result(f"当前聚焦：#{selected} {team['name']}\n可直接发送：报名 心法 角色名 [老板]")
+        permission_error = await self._permission_error(event)
+        if permission_error:
+            return self._result(permission_error, False)
+        try:
+            team = await self.team.focus_team(event.unified_msg_origin, team_id)
+        except TeamNotFoundError:
+            return await self._team_list_result(event.unified_msg_origin)
+        return self._result(f"已聚焦团队 #{team_id} {team['name']}。\n可直接发送：报名 心法 角色名 [老板]")
+
+    async def list_teams(self, event: AstrMessageEvent) -> dict[str, Any]:
+        teams = await self.team.list_teams(event.unified_msg_origin)
+        selected = await self.team.focused_team_id(event.unified_msg_origin)
+        for team in teams:
+            team["focused"] = int(team["id"]) == selected
+        if self._view_as_text():
+            return self._result(self._format_team_list(teams))
+        return self._image_result(await load_template("team.html"), {
+            "mode": "list", "teams": teams, "focused_team_id": selected,
+        })
+
     @staticmethod
     def _result(text: str, success: bool = True) -> dict[str, Any]:
         """Build the standard text result consumed by ``MessageBuilder.plain_msg``.
@@ -80,12 +121,12 @@ class TeamManager:
             Plain-text team summary.
         """
         if not teams:
-            return "当前会话暂无团队。"
-        lines = ["当前会话团队列表："]
+            return "当前暂无团队。"
+        lines = ["团队列表："]
         for team in teams:
             status = "报名中" if team["registration_open"] else "未开放"
             lines.append(
-                f"#{team['id']} {team['name']}｜{status}｜"
+                f"#{team['id']} {team['name']}{'（已聚焦）' if team.get('focused') else ''}｜{status}｜"
                 f"{team['member_count']}/{team['capacity']} 人｜"
                 f"老板 {team['boss_count']} 人"
             )
@@ -167,6 +208,9 @@ class TeamManager:
             Standard message result containing basic team information.
         """
         teams = await self.team.list_teams(session_id)
+        selected = await self.team.focused_team_id(session_id)
+        for team in teams:
+            team["focused"] = int(team["id"]) == selected
         return self._result(self._format_team_list(teams))
 
     async def create(
@@ -211,6 +255,7 @@ class TeamManager:
             f"人数：{team['capacity']} 人\n"
             f"公告：{team['announcement'] or '无'}\n"
             f"当前未开放报名，请使用：打开报名 {team['id']}"
+            + ("\n已自动聚焦，可直接发送：报名 心法 角色名 [老板]" if await self.team.focused_team_id(event.unified_msg_origin) == team["id"] else "")
         )
 
     async def open_registration(
@@ -230,6 +275,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0:
             return self._result("用法：打开报名 团编号", False)
         team = await self.team.set_registration(event.unified_msg_origin, team_id, True)
@@ -254,6 +302,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0:
             return self._result("用法：关闭报名 团编号", False)
         team = await self.team.set_registration(
@@ -276,6 +327,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0:
             return self._result("用法：结束团队 团编号", False)
         if not await self.team.end_team(event.unified_msg_origin, team_id):
@@ -295,7 +349,7 @@ class TeamManager:
         if permission_error:
             return self._result(permission_error, False)
         count = await self.team.end_all(event.unified_msg_origin)
-        return self._result(f"已结束当前会话的全部团队，共删除 {count} 个团队。")
+        return self._result(f"已结束当前数据范围的全部团队，共删除 {count} 个团队。")
 
     async def clear_members(
         self,
@@ -314,6 +368,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0:
             return self._result("用法：清空报名 团编号", False)
         count = await self.team.clear_members(event.unified_msg_origin, team_id)
@@ -341,8 +398,11 @@ class TeamManager:
         Returns:
             Standard message result.
         """
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0 or not kungfu.strip() or not role_name.strip():
-            return self._result("用法：报名 团编号 心法 角色名 [老板]", False)
+            return self._result("用法：报名 [团编号] 心法 角色名 [老板]", False)
         if boss_mark and boss_mark != "老板":
             return self._result("可选标记只能填写“老板”。", False)
         try:
@@ -382,8 +442,11 @@ class TeamManager:
         Returns:
             Standard message result.
         """
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0 or not role_name.strip():
-            return self._result("用法：取消报名 团编号 角色名", False)
+            return self._result("用法：取消报名 [团编号] 角色名", False)
         try:
             removed = await self.team.cancel(
                 event.unified_msg_origin,
@@ -412,6 +475,8 @@ class TeamManager:
         Returns:
             Standard message result.
         """
+        if team_id <= 0:
+            team_id = await self.team.focused_team_id(event.unified_msg_origin)
         if team_id > 0:
             team = await self.team.get_team(event.unified_msg_origin, team_id)
             if team:
@@ -422,11 +487,7 @@ class TeamManager:
                     template,
                     {"mode": "detail", "team": self._prepare_team_image(team)},
                 )
-        teams = await self.team.list_teams(event.unified_msg_origin)
-        if self._view_as_text():
-            return self._result(self._format_team_list(teams))
-        template = await load_template("team.html")
-        return self._image_result(template, {"mode": "list", "teams": teams})
+        return await self.list_teams(event)
 
     async def blacklist(
         self,
@@ -437,6 +498,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0:
             return self._result("用法：团队黑本 团编号", False)
 
@@ -462,6 +526,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0 or not role_name or not new_role_name or not kungfu:
             return self._result(
                 "用法：修改报名 团编号 原角色名 新角色名 心法 [老板]",
@@ -499,6 +566,9 @@ class TeamManager:
         permission_error = await self._permission_error(event)
         if permission_error:
             return self._result(permission_error, False)
+        team_id = await self._selected_team_id(event, team_id)
+        if team_id <= 0:
+            return await self._focus_required(event)
         if team_id <= 0 or first_slot <= 0 or second_slot <= 0:
             return self._result("用法：交换位置 团编号 位置1 位置2", False)
         try:

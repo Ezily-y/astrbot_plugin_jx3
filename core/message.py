@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -6,7 +7,7 @@ from aiocqhttp.exceptions import ActionFailed
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.core import html_renderer
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.session_waiter import (
     SessionController,
     session_waiter,
@@ -17,6 +18,7 @@ from .cache import CacheService
 from .event_push import EventPushService
 from .jx3api_data import JX3APIService
 from .jx3box_data import JX3BOXService
+from .local_renderer import LocalHtmlRenderer
 from .team_manager import TeamManager
 from .template import secure_render_template
 
@@ -71,13 +73,14 @@ class MessageBuilder:
         self.icons = icons
         self.render_config = render_config if isinstance(render_config, dict) else {}
         self.cache = cache
+        self.local_renderer = LocalHtmlRenderer(Path(get_astrbot_temp_path()))
 
 
     def _build_render_options(
         self,
         overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """根据插件配置构造 AstrBot HTML 截图参数。"""
+        """根据插件配置构造共用的本地 HTML 截图参数。"""
         image_format = str(self.render_config.get("format", "jpeg")).lower()
         if image_format not in self._RENDER_FORMATS:
             image_format = "jpeg"
@@ -106,6 +109,8 @@ class MessageBuilder:
             "full_page": True,
             "omit_background": False,
             "type": image_format,
+            "allow_remote_images": True,
+            "java_script_enabled": True,
         }
         options.update(overrides or {})
         if options.get("type") == "png":
@@ -117,15 +122,13 @@ class MessageBuilder:
         self,
         tmpl: str,
         data: dict,
-        return_url=True,
         options: dict | None = None,
     ) -> str:
-        """渲染 HTML"""
-        return await html_renderer.render_custom_template(
+        """所有 HTML 查询共用同一个本地渲染器和浏览器进程。"""
+        return await self.local_renderer.render(
             secure_render_template(tmpl),
             data,
-            return_url=return_url,
-            options=self._build_render_options(options),
+            self._build_render_options(options),
         )
 
     @staticmethod
@@ -221,7 +224,6 @@ class MessageBuilder:
             rendered_path = await self.html_render(
                 self._ensure_data_time_footer(template),
                 payload,
-                return_url=False,
                 options=options,
             )
             if self.cache and cache_key:
@@ -265,7 +267,9 @@ class MessageBuilder:
         variant_signature = cache_variant or self.cache.current_command_signature()
         scope_signature = ""
         if effective_cache_name in self._SESSION_SCOPED_IMAGE_NAMES:
-            scope_signature = self.cache.value_signature(event.unified_msg_origin)
+            scope_signature = self.cache.value_signature(
+                self.team_manager.team.scope.key(event.unified_msg_origin)
+            )
         return effective_cache_name, self.cache.build_image_request_key(
             effective_cache_name,
             self._build_render_options(render_options),
@@ -369,7 +373,7 @@ class MessageBuilder:
 
 
     async def adaptive_msg(self, event: AstrMessageEvent, action):
-        """Send a standard result as text or as a freshly rendered image."""
+        """Send team results as text or a freshly rendered local image."""
         try:
             data = await action()
             if data["code"] != 200:
@@ -384,6 +388,10 @@ class MessageBuilder:
                 include_icons=True,
                 data_time=self._format_data_time(data),
                 disable_cache=True,
+                render_options={
+                    "allow_remote_images": False,
+                    "java_script_enabled": False,
+                },
             )
             await event.send(event.image_result(image_path))
         except ActionFailed as exc:
@@ -396,8 +404,10 @@ class MessageBuilder:
             logger.error(f"功能函数执行错误: {exc}")
             await event.send(event.plain_result("猪脑过载，请稍后再试"))
         except Exception as exc:
-            logger.error(f"功能函数执行错误: {exc}")
-            await event.send(event.plain_result("猪脑过载，请稍后再试"))
+            logger.exception(f"团队图片本地生成失败: {exc}")
+            await event.send(event.plain_result(
+                "团队图片本地生成失败，请检查 Playwright 和 Chromium 安装及插件日志。"
+            ))
 
 
     async def image_msg(self, event: AstrMessageEvent, action):
@@ -1108,7 +1118,7 @@ class MessageBuilder:
         event: AstrMessageEvent,
         team_id: int = 0,
     ):
-        """打开报名 团编号"""
+        """打开报名 [团编号]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.open_registration(event, team_id),
@@ -1119,14 +1129,14 @@ class MessageBuilder:
         event: AstrMessageEvent,
         team_id: int = 0,
     ):
-        """关闭报名 团编号"""
+        """关闭报名 [团编号]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.close_registration(event, team_id),
         )
 
     async def team_end(self, event: AstrMessageEvent, team_id: int = 0):
-        """结束团队 团编号"""
+        """结束团队 [团编号]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.end(event, team_id),
@@ -1144,7 +1154,7 @@ class MessageBuilder:
         event: AstrMessageEvent,
         team_id: int = 0,
     ):
-        """清空报名 团编号"""
+        """清空报名 [团编号]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.clear_members(event, team_id),
@@ -1158,7 +1168,7 @@ class MessageBuilder:
         role_name: str = "",
         boss_mark: str = "",
     ):
-        """报名 团编号 心法 角色名 [老板]"""
+        """报名 [团编号] 心法 角色名 [老板]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.signup(
@@ -1176,7 +1186,7 @@ class MessageBuilder:
         team_id: int = 0,
         role_name: str = "",
     ):
-        """取消报名 团编号 角色名"""
+        """取消报名 [团编号] 角色名"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.cancel_signup(event, team_id, role_name),
@@ -1193,12 +1203,20 @@ class MessageBuilder:
             lambda: self.team_manager.view(event, team_id),
         )
 
+    async def team_focus(self, event: AstrMessageEvent, team_id: int = 0):
+        """聚焦团队 [团编号]；不带编号时查看当前聚焦。"""
+        return await self.plain_msg(event, lambda: self.team_manager.focus(event, team_id))
+
+    async def team_list(self, event: AstrMessageEvent):
+        """团队列表：显示全部团队及当前聚焦。"""
+        return await self.adaptive_msg(event, lambda: self.team_manager.list_teams(event))
+
     async def team_blacklist(
         self,
         event: AstrMessageEvent,
         team_id: int = 0,
     ):
-        """团队黑本 团编号"""
+        """团队黑本 [团编号]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.blacklist(event, team_id),
@@ -1213,7 +1231,7 @@ class MessageBuilder:
         kungfu: str = "",
         boss_mark: str = "",
     ):
-        """修改报名 团编号 原角色名 新角色名 心法 [老板]"""
+        """修改报名 [团编号] 原角色名 新角色名 心法 [老板]"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.update_member(
@@ -1233,7 +1251,7 @@ class MessageBuilder:
         first_slot: int = 0,
         second_slot: int = 0,
     ):
-        """交换位置 团编号 位置1 位置2"""
+        """交换位置 [团编号] 位置1 位置2"""
         return await self.plain_msg(
             event,
             lambda: self.team_manager.swap_slots(

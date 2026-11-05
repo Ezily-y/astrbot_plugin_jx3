@@ -4,6 +4,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from .sqlite import AsyncSQLiteDB
+from .session_scope import SessionScope
 
 if TYPE_CHECKING:
     from .kungfu_alias import KungfuAliasService
@@ -26,14 +27,20 @@ class TeamService:
         sqlite: AsyncSQLiteDB,
         kungfu_alias: KungfuAliasService,
         team_rules: TeamRuleService,
+        scope: SessionScope | None = None,
     ):
         self.sql = sqlite
         self.kungfu_alias = kungfu_alias
         self.team_rules = team_rules
         self._write_lock = team_rules.write_lock
+        self.scope = scope or SessionScope(sqlite)
 
     async def initialize(self):
         """Create the team tables and indexes when they do not exist."""
+        await self.sql.execute(
+            "CREATE TABLE IF NOT EXISTS raid_team_focus "
+            "(session_id TEXT PRIMARY KEY, team_id INTEGER NOT NULL)"
+        )
         await self.sql.execute(
             """
             CREATE TABLE IF NOT EXISTS raid_teams (
@@ -142,7 +149,7 @@ class TeamService:
         """
         params: tuple[Any, ...] = ()
         where = ""
-        if session_id is not None:
+        if session_id is not None and self.scope.isolated:
             where = "WHERE t.session_id=?"
             params = (self._session_id(session_id),)
         rows = await self.sql.fetch_all(
@@ -184,7 +191,7 @@ class TeamService:
         Returns:
             Detailed team dictionary, or ``None`` when it does not exist.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         team = await self.sql.fetch_one(
             """
@@ -228,6 +235,7 @@ class TeamService:
         for team in teams:
             item = await self.get_team(team["session_id"], team["id"])
             if item:
+                item["focused"] = await self.focused_team_id(team["session_id"]) == int(team["id"])
                 detailed.append(item)
         return detailed
 
@@ -280,6 +288,8 @@ class TeamService:
         team = await self.get_team(normalized_session, team_id)
         if not team:
             raise RuntimeError("团队创建后无法读取")
+        if len(await self.list_teams(normalized_session)) == 1:
+            await self.focus_team(normalized_session, team_id)
         return team
 
     async def set_registration(
@@ -298,7 +308,7 @@ class TeamService:
         Returns:
             Updated team details, or ``None`` when the team does not exist.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         async with self._write_lock, self.sql.transaction():
             affected = await self.sql.execute_affected(
@@ -323,7 +333,7 @@ class TeamService:
         Returns:
             Whether a team was deleted.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         async with self._write_lock, self.sql.transaction():
             team = await self.sql.fetch_one(
@@ -372,6 +382,13 @@ class TeamService:
         Returns:
             Number of deleted teams.
         """
+        self.scope.key(session_id)
+        if not self.scope.isolated:
+            teams = await self.list_teams(session_id)
+            count = 0
+            for team in teams:
+                count += int(await self.end_team(team["session_id"], team["id"]))
+            return count
         normalized_session = self._session_id(session_id)
         async with self._write_lock, self.sql.transaction():
             row = await self.sql.fetch_one(
@@ -426,7 +443,7 @@ class TeamService:
         Returns:
             Number of removed members, or ``None`` when the team does not exist.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         async with self._write_lock, self.sql.transaction():
             team = await self.sql.fetch_one(
@@ -457,7 +474,7 @@ class TeamService:
             TeamNotFoundError: The team is absent from the requested session.
             ValueError: Registration is closed, full, or the role already exists.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         requested_kungfu = self._text(kungfu, "心法", 50)
         normalized_role = self._text(role_name, "角色名", 80)
@@ -558,7 +575,7 @@ class TeamService:
         is_boss: bool,
     ) -> dict[str, Any]:
         """Update a member while preserving its current team position."""
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         normalized_role = self._text(role_name, "原角色名", 80)
         normalized_new_role = self._text(new_role_name, "新角色名", 80)
@@ -642,7 +659,7 @@ class TeamService:
         second_slot: Any,
     ) -> dict[str, Any]:
         """Swap two occupied/empty positions in one session-scoped team."""
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         try:
             normalized_first = int(first_slot)
@@ -752,7 +769,7 @@ class TeamService:
         Raises:
             TeamNotFoundError: The team is absent from the requested session.
         """
-        normalized_session = self._session_id(session_id)
+        normalized_session = await self.scope.owner("raid_teams", team_id, session_id)
         normalized_team_id = self._team_id(team_id)
         normalized_role = self._text(role_name, "角色名", 80)
         async with self._write_lock, self.sql.transaction():
@@ -770,3 +787,29 @@ class TeamService:
                 (normalized_team_id, normalized_role),
             )
         return bool(affected)
+
+    async def focus_team(self, session_id: Any, team_id: Any) -> dict[str, Any]:
+        team = await self.get_team(session_id, team_id)
+        if not team:
+            raise TeamNotFoundError("团队不存在")
+        await self.sql.execute(
+            "INSERT INTO raid_team_focus (session_id, team_id) VALUES (?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET team_id=excluded.team_id",
+            (self.scope.key(session_id), int(team["id"])),
+        )
+        return team
+
+    async def focused_team_id(self, session_id: Any) -> int:
+        teams = await self.list_teams(session_id)
+        if len(teams) == 1:
+            await self.focus_team(session_id, teams[0]["id"])
+            return int(teams[0]["id"])
+        key = self.scope.key(session_id)
+        row = await self.sql.fetch_one(
+            "SELECT team_id FROM raid_team_focus WHERE session_id=?", (key,)
+        )
+        if row and any(int(team["id"]) == int(row["team_id"]) for team in teams):
+            return int(row["team_id"])
+        if row:
+            await self.sql.delete("raid_team_focus", "session_id=?", (key,))
+        return 0

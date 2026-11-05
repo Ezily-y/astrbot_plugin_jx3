@@ -17,12 +17,12 @@ def load_dispatch_plugin(source_path: Path):
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "Jx3ApiPlugin"
     )
-    names = {"parse_message", "resolve_command", "on_all_message"}
+    names = {"parse_message", "resolve_command", "_prepare_team_args", "on_all_message"}
     methods = [node for node in plugin.body if getattr(node, "name", "") in names]
     if {node.name for node in methods} != names:
         raise AssertionError("Production command dispatch methods are missing")
     for method in methods:
-        method.decorator_list = []
+        method.decorator_list = [d for d in method.decorator_list if isinstance(d, ast.Name) and d.id == "staticmethod"]
     plugin.bases = []
     plugin.keywords = []
     plugin.decorator_list = []
