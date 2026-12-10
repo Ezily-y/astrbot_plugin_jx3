@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from pathlib import Path
 from sys import maxsize
@@ -7,10 +8,12 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
+from .core import features
 from .core.bilei_data import BiLeidata
 from .core.cache import CacheService
 from .core.capabilities import CapabilityCatalog
 from .core.event_push import EventPushService
+from .core.feature_settings import FeatureSettingsService
 from .core.fun_basic import load_as_base64
 from .core.jx3api_data import JX3APIService
 from .core.jx3box_data import JX3BOXService
@@ -34,7 +37,7 @@ PLUGIN_NAME = "astrbot_plugin_jx3"
     "astrbot_plugin_jx3",
     "fxdyz",
     "聚合剑网三游戏数据，提供查询、团队管理、图片渲染、本地避雷和实时事件推送。",
-    "3.5.5",
+    "3.7.4",
     "https://github.com/Ezily-y/astrbot_plugin_jx3",
 )
 class Jx3ApiPlugin(Star):
@@ -62,6 +65,9 @@ class Jx3ApiPlugin(Star):
         # 注册插件管理页接口
         self.webui.register(context, PLUGIN_NAME)
 
+        # 后台校验 LV1/LV2 令牌，避免网络异常拖慢插件启动。
+        self._token_validation_task: asyncio.Task | None = None
+
         # 声明指令集
         self.command_map = {}
         self.capabilities = None
@@ -74,6 +80,7 @@ class Jx3ApiPlugin(Star):
             # 数据库初始化
             await self.local_sql_db.connect()
             await self.cache.initialize()
+            await self.feature_settings.initialize()
             await self.bilei.initialize()
             await self.init_trade_item_cache_data()
             await self.kungfu_alias.initialize()
@@ -82,13 +89,17 @@ class Jx3ApiPlugin(Star):
             await self.team.initialize()
             await self.team_rules.initialize()
 
-            # 获取区服目录，用于识别完整参数与区服别名。
-            await self.server_binding.update_server_catalog(
-                await self.jx3api.server_list()
-            )
-
             # 开启实时事件通道
             await self.event_push.initialize()
+
+            # 启动后校验令牌：LV1 配置但无效时按约定输出警告日志。
+            self._token_validation_task = asyncio.create_task(
+                self.jx3api.validate_tokens(),
+                name="jx3api-token-validation",
+            )
+            self._token_validation_task.add_done_callback(
+                self._log_token_validation_result
+            )
 
         except Exception:
             if self.event_push is not None:
@@ -116,11 +127,30 @@ class Jx3ApiPlugin(Star):
             event.get_message_str(), self.conf
         )
 
+    @staticmethod
+    def _log_token_validation_result(task: asyncio.Task) -> None:
+        """记录后台令牌校验任务中未预期的异常。"""
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("校验 JX3API LV1/LV2 令牌失败")
+
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""
 
         if self.jx3cmd:
             await self.jx3cmd.local_renderer.close()
+
+        if self._token_validation_task and not self._token_validation_task.done():
+            self._token_validation_task.cancel()
+            try:
+                await self._token_validation_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("停止 JX3API 令牌校验任务失败")
 
         if self.cache:
             await self.cache.stop()
@@ -151,7 +181,6 @@ class Jx3ApiPlugin(Star):
         self.local_data_path = self.local_data_dir / "local_data.db"
         self.cache_image_dir = self.local_data_dir / "cache" / "images"
         self.kungfu_seed_path = self.plugin_data_dir / "kungfu.json"
-        self.server_alias_seed_path = self.plugin_data_dir / "server_aliases.json"
 
         # 图片文件路径
         self.plugin_temp_img = self.plugin_temp_dir / "img"
@@ -162,7 +191,6 @@ class Jx3ApiPlugin(Star):
         # 数据路径打印
         logger.debug(f"本地数据路径: {self.local_data_path}")
         logger.debug(f"心法种子数据路径: {self.kungfu_seed_path}")
-        logger.debug(f"区服别名种子数据路径: {self.server_alias_seed_path}")
         logger.debug(f"图片文件路径: {self.plugin_temp_img}")
         logger.debug(f"沙盘图片文件路径: {self.plugin_temp_sand}")
         logger.debug(f"图片文件路径: {self.plugin_temp_sect}")
@@ -192,6 +220,7 @@ class Jx3ApiPlugin(Star):
             self.cache_image_dir,
             (self.plugin_temp_dir,),
         )
+        self.feature_settings = FeatureSettingsService(self.local_sql_db)
         # 剑网三功能实例化
         self.bilei = BiLeidata(self.local_sql_db, self.session_scope)
         self.jx3api = JX3APIService(self.conf, self.local_sql_db, self.cache)
@@ -200,11 +229,7 @@ class Jx3ApiPlugin(Star):
             self.local_sql_db,
             self.kungfu_seed_path,
         )
-        self.server_binding = ServerBindingService(
-            self.local_sql_db,
-            self.server_alias_seed_path,
-            self.session_scope,
-        )
+        self.server_binding = ServerBindingService(self.local_sql_db, self.session_scope)
         self.session_control = SessionControlService(self.local_sql_db)
         self.team_rules = TeamRuleService(self.local_sql_db, self.kungfu_alias, self.session_scope)
         self.team = TeamService(
@@ -237,11 +262,12 @@ class Jx3ApiPlugin(Star):
             self.server_binding,
             self.kungfu_alias,
             self.session_control,
-            self.bilei,
+            self.feature_settings,
             self.cache,
             self.team,
             self.team_rules,
             self.icons["sect"],
+            plugin=self,
         )
         self.jx3cmd = MessageBuilder(
             self.jx3api,
@@ -291,10 +317,8 @@ class Jx3ApiPlugin(Star):
             "披风会": self.jx3cmd.pifenghui,
             "云从社": self.jx3cmd.yunchongshe,
             "楚天社": self.jx3cmd.chutianshe,
-            "关隘": self.jx3cmd.guanaishouling,
             "赤兔": self.jx3cmd.benrichitu,
             "本周赤兔": self.jx3cmd.benzhouchitu,
-            "阵营奉献": self.jx3cmd.zhenyingevent,
             "烟花": self.jx3cmd.yanhuachaxun,
             "刷马": self.jx3cmd.shuma,
             "马场": self.jx3cmd.machang,
@@ -308,7 +332,9 @@ class Jx3ApiPlugin(Star):
             "决斗挑战": self.jx3cmd.juedoutiaozhan,
             "帮会排行": self.jx3cmd.banghuipaihang,
             "阵营排行": self.jx3cmd.zhenyingpaihang,
-            "其他排行": self.jx3cmd.qitapaihang,
+            "个人排行": self.jx3cmd.gerenpaihang,
+            "据点贡献": self.jx3cmd.judiangongxian,
+            "绝境战场": self.jx3cmd.juejingzhanchang,
             "试炼排行": self.jx3cmd.shilianpaixing,
             "资历": self.jx3cmd.zili,
             "阵营拍卖": self.jx3cmd.zhengyingpaimai,
@@ -325,15 +351,15 @@ class Jx3ApiPlugin(Star):
             "随机秀": self.jx3cmd.shuijimingpian,
             "奇遇": self.jx3cmd.juesheqiyu,
             "查询": self.jx3cmd.juesheqiyu,
-            "未出": self.jx3cmd.weizuoqiyu,
             "汇总": self.jx3cmd.qiyuhuizong,
             "近期": self.jx3cmd.jinqiqiyu,
             "统计": self.jx3cmd.qiyutongji,
             "攻略": self.jx3cmd.qiyugonglue,
             "精耐": self.jx3cmd.jingnai,
             "百战": self.jx3cmd.baizhan,
-            "成就": self.jx3cmd.chengjiu,
+            "蹲宠": self.jx3cmd.dunchong,
             "角色": self.jx3cmd.jueshe,
+            "在线": self.jx3cmd.juesezaixian,
             "属性": self.jx3cmd.shuxing,
             "装备": self.jx3cmd.zhuangbei,
             "阵眼": self.jx3cmd.zhenyan,
@@ -346,8 +372,6 @@ class Jx3ApiPlugin(Star):
             "小药": self.jx3cmd.xiaoyao,
             "骗子": self.jx3cmd.pianzhi,
             "花价": self.jx3cmd.huajia,
-            "装饰": self.jx3cmd.zhuangshi,
-            "器物": self.jx3cmd.qiwu,
             "拜师": self.jx3cmd.baishi,
             "收徒": self.jx3cmd.shoutu,
             "维护": self.jx3cmd.weihu,
@@ -373,6 +397,9 @@ class Jx3ApiPlugin(Star):
             "技改": self.jx3cmd.jigai,
             "解密": self.jx3cmd.jiemi,
             "掉落": self.jx3cmd.diaoluo,
+            "副本掉落": self.jx3cmd.fuben_diaoluo,
+            "模拟黑本": self.jx3cmd.moniheiben,
+            "秒伤": self.jx3cmd.miaoshang,
             "宏": self.jx3cmd.hong,
             "交易行": self.jx3cmd.jiaoyihang,
             "绑定区服": self.bind_server,
@@ -386,7 +413,6 @@ class Jx3ApiPlugin(Star):
             "开团": self.jx3cmd.team_create,
             "打开报名": self.jx3cmd.team_open_registration,
             "关闭报名": self.jx3cmd.team_close_registration,
-            "关闭报警": self.jx3cmd.team_close_registration,
             "结束团队": self.jx3cmd.team_end,
             "结束全部团队": self.jx3cmd.team_end_all,
             "清空报名": self.jx3cmd.team_clear_members,
@@ -405,11 +431,28 @@ class Jx3ApiPlugin(Star):
             "删除限制": self.jx3cmd.team_delete_rule,
             "恢复默认限制": self.jx3cmd.team_reset_rules,
         }
-        self.cache.register_image_names(
-            command_name
-            for command_name, handler in self.command_map.items()
-            if handler.__name__ in MessageBuilder.IMAGE_RENDER_HANDLERS
+        full_command_map = dict(self.command_map)
+        enabled = self.feature_settings.enabled()
+        self.command_map = {
+            name: handler
+            for name, handler in self.command_map.items()
+            if features.command_enabled(name, enabled)
+        }
+        self.cache.register_image_commands(
+            {
+                command_name: features.command_feature(command_name)
+                for command_name, handler in full_command_map.items()
+                if handler.__name__ in MessageBuilder.IMAGE_RENDER_HANDLERS
+            }
         )
+
+    def enabled_features(self) -> dict[str, bool]:
+        """返回当前生效的功能开关状态。"""
+        return self.feature_settings.enabled()
+
+    def apply_feature_settings(self) -> None:
+        """功能开关变更后重新注册指令，无需重启插件。"""
+        self.ini_command_map()
 
     def parse_message(self, text: str) -> list[str] | None:
         """消息解析"""
@@ -471,7 +514,7 @@ class Jx3ApiPlugin(Star):
         event: AstrMessageEvent,
         args: list[str],
     ) -> list[str]:
-        """补齐会话绑定、解析区服别名，并支持用“全区”显式传空区服。"""
+        """补齐会话绑定，并通过官方接口把区服参数解析为标准名称。"""
         params = [
             parameter
             for parameter in inspect.signature(handler).parameters.values()
@@ -492,21 +535,20 @@ class Jx3ApiPlugin(Star):
         bound_server = await self.server_binding.get_binding(event.unified_msg_origin)
         has_server_arg = server_index < len(prepared)
 
-        if bound_server:
-            explicit_server = has_server_arg and (
-                self.server_binding.is_all_servers_query(prepared[server_index])
-                or self.server_binding.is_known_server(prepared[server_index])
-            )
-            if explicit_server:
-                prepared[server_index] = self.server_binding.resolve_query_server(
-                    prepared[server_index]
-                )
-            else:
+        if not has_server_arg:
+            if bound_server:
                 prepared.insert(server_index, bound_server)
-        elif has_server_arg:
-            prepared[server_index] = self.server_binding.resolve_query_server(
-                prepared[server_index]
-            )
+            return prepared
+
+        if self.server_binding.is_all_servers_query(prepared[server_index]):
+            prepared[server_index] = ""
+            return prepared
+
+        resolved_server = await self.jx3api.server_search(prepared[server_index])
+        if resolved_server:
+            prepared[server_index] = resolved_server
+        elif bound_server:
+            prepared.insert(server_index, bound_server)
 
         return prepared
 
@@ -665,9 +707,12 @@ class Jx3ApiPlugin(Star):
                 else "当前会话尚未绑定区服。\n用法：绑定区服 区服名"
             )
         else:
-            server = self.server_binding.resolve_server(server_name)
-            await self.server_binding.set_binding(session_id, server)
-            text = f"当前会话已绑定区服：{server}"
+            server = await self.jx3api.server_search(server_name)
+            if not server:
+                text = f"未找到区服：{server_name}"
+            else:
+                await self.server_binding.set_binding(session_id, server)
+                text = f"当前会话已绑定区服：{server}"
         await event.send(event.plain_result(text))
 
     async def unbind_server(self, event: AstrMessageEvent):

@@ -71,10 +71,16 @@
     --jx3-page-width: 1040px;
 }
 
-.jx3-template--diaoluo,
-.jx3-template--qiyuhuizong,
-.jx3-template--zhenyingevent {
+.jx3-template--qiyuhuizong {
     --jx3-page-width: 1080px;
+}
+
+.jx3-template--raid_rewards {
+    --jx3-page-width: 1320px;
+}
+
+.jx3-template--raid_simulate {
+    --jx3-page-width: 1440px;
 }
 
 .jx3-template--richangyuche,
@@ -89,9 +95,7 @@
     --jx3-page-width: 1120px;
 }
 
-.jx3-template--bangzhanjilu,
-.jx3-template--chengjiu,
-.jx3-template--guanaishouling {
+.jx3-template--bangzhanjilu {
     --jx3-page-width: 1180px;
 }
 

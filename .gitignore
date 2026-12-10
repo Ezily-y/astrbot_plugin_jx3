@@ -12,6 +12,15 @@ tests/*
 !tests/test_chitu.py
 !tests/test_equipment.py
 !tests/test_local_renderer.py
+!tests/test_features.py
+!tests/test_features_webui.js
+!tests/test_api_routes.py
+!tests/test_event_push.py
+!tests/test_token_pool.py
+!tests/test_steed.py
+!tests/test_chengbeng.py
+!tests/test_raid_rewards.py
+!tests/test_diaoluo.py
 .pytest_cache/
 .coverage
 .coverage.*
