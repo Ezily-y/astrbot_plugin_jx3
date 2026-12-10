@@ -4,16 +4,18 @@ import asyncio
 import re
 from typing import TYPE_CHECKING, Any
 
+from astrbot.api import logger
 from astrbot.api.star import Context
 from astrbot.api.web import error_response, json_response, request
 
+from . import features
 from .event_push import EVENT_NAMES, FREE_EVENT_ACTIONS
 from .team import TeamNotFoundError
 
 if TYPE_CHECKING:
-    from .bilei_data import BiLeidata
     from .cache import CacheService
     from .event_push import EventPushService
+    from .feature_settings import FeatureSettingsService
     from .jx3api_data import JX3APIService
     from .kungfu_alias import KungfuAliasService
     from .server_binding import ServerBindingService
@@ -32,26 +34,31 @@ class WebUIService:
         server_binding: ServerBindingService,
         kungfu_alias: KungfuAliasService,
         session_control: SessionControlService,
-        bilei: BiLeidata,
+        feature_settings: FeatureSettingsService,
         cache: CacheService,
         team: TeamService,
         team_rules: TeamRuleService,
         team_kungfu_icons: dict[str, str],
+        plugin: Any = None,
     ):
         self.jx3api = jx3api
         self.event_push = event_push
         self.server_binding = server_binding
         self.kungfu_alias = kungfu_alias
         self.session_control = session_control
-        self.bilei = bilei
+        self.feature_settings = feature_settings
         self.cache = cache
         self.team = team
         self.team_rules = team_rules
         self.team_kungfu_icons = team_kungfu_icons
+        self.plugin = plugin
+        self._feature_settings_lock = asyncio.Lock()
 
     def register(self, context: Context, plugin_name: str):
         routes = (
             ("dashboard", self.dashboard, ["GET"], "读取会话管理数据"),
+            ("features/status", self.get_feature_status, ["GET"], "读取功能开关状态"),
+            ("features/save", self.save_features, ["POST"], "保存功能开关"),
             (
                 "subscriptions/save",
                 self.save_subscription,
@@ -64,11 +71,7 @@ class WebUIService:
                 ["POST"],
                 "删除会话事件推送配置",
             ),
-            ("bindings/save", self.save_binding, ["POST"], "保存会话区服绑定"),
             ("bindings/delete", self.delete_binding, ["POST"], "删除会话区服绑定"),
-            ("aliases/save", self.save_aliases, ["POST"], "保存区服别名"),
-            ("aliases/delete", self.delete_aliases, ["POST"], "删除区服别名"),
-            ("aliases/restore", self.restore_aliases, ["POST"], "恢复默认区服别名"),
             ("kungfu/save", self.save_kungfu, ["POST"], "保存心法别名"),
             (
                 "kungfu/role-type",
@@ -94,12 +97,6 @@ class WebUIService:
                 self.delete_session_control_entry,
                 ["POST"],
                 "删除会话控制名单",
-            ),
-            (
-                "bilei/legacy/migrate",
-                self.migrate_legacy_bilei,
-                ["POST"],
-                "迁移旧避雷记录到指定会话",
             ),
             ("cache/settings/save", self.save_cache_setting, ["POST"], "保存缓存时间"),
             ("cache/limits/save", self.save_cache_limits, ["POST"], "保存缓存容量限制"),
@@ -162,10 +159,8 @@ class WebUIService:
         (
             bindings,
             subscriptions,
-            aliases,
             kungfu,
             session_control,
-            legacy_bilei,
             token_stats,
             cache,
             teams,
@@ -173,10 +168,8 @@ class WebUIService:
         ) = await asyncio.gather(
             self.server_binding.list_bindings(),
             self.event_push.list_subscription_statuses(),
-            self.server_binding.list_aliases(),
             self.kungfu_alias.list_kungfu(),
             self.session_control.get_state(),
-            self.bilei.list_legacy_records(),
             self.jx3api.token_stats(),
             self.cache.dashboard(),
             self.team.dashboard(),
@@ -186,13 +179,10 @@ class WebUIService:
             {
                 "bindings": bindings,
                 "subscriptions": subscriptions,
-                "aliases": aliases,
                 "kungfu": kungfu,
-                "servers": [item["server"] for item in aliases],
                 "events": {str(action): name for action, name in EVENT_NAMES.items()},
                 "free_event_actions": sorted(FREE_EVENT_ACTIONS),
                 "session_control": session_control,
-                "legacy_bilei": legacy_bilei,
                 "token_stats": token_stats,
                 "cache": cache,
                 "teams": teams,
@@ -200,15 +190,51 @@ class WebUIService:
                 "team_kungfu_icons": {
                     kungfu: self.team_kungfu_icons[kungfu]
                     for kungfu in {
-                        member["kungfu"]
-                        for team in teams
-                        for member in team["members"]
+                        member["kungfu"] for team in teams for member in team["members"]
                     }
                     if kungfu in self.team_kungfu_icons
                 },
                 "team_rule_sessions": team_rule_sessions,
             }
         )
+
+    async def get_feature_status(self):
+        """读取功能开关，返回前等待进行中的保存完成。
+
+        Returns:
+            包含开关状态和功能目录的 JSON 响应。
+        """
+        async with self._feature_settings_lock:
+            enabled = await self.feature_settings.get_enabled()
+        return json_response(
+            {
+                "features": enabled,
+                "feature_catalog": features.describe(enabled),
+            }
+        )
+
+    async def save_features(self):
+        """保存功能开关并立即重建指令表。
+
+        Returns:
+            保存后的开关状态；数据无效或写入失败时返回错误响应。
+        """
+        try:
+            payload = await self._json_payload()
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+
+        try:
+            async with self._feature_settings_lock:
+                enabled = await self.feature_settings.save(payload.get("features"))
+                self.plugin.apply_feature_settings()
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        except Exception:
+            logger.exception("保存功能开关失败")
+            return error_response("功能开关保存失败，请稍后重试", status_code=500)
+
+        return json_response({"saved": True, "features": enabled})
 
     async def save_subscription(self):
         try:
@@ -231,20 +257,6 @@ class WebUIService:
             return error_response(str(exc), status_code=400)
         return json_response({"deleted": True})
 
-    async def save_binding(self):
-        try:
-            payload = await self._json_payload()
-            server = self.server_binding.resolve_standard_server(payload.get("server"))
-            if not server:
-                raise ValueError("绑定区服必须选择标准区服")
-            await self.server_binding.set_binding(
-                str(payload.get("session_id") or ""),
-                server,
-            )
-        except ValueError as exc:
-            return error_response(str(exc), status_code=400)
-        return json_response({"saved": True})
-
     async def delete_binding(self):
         try:
             payload = await self._json_payload()
@@ -255,35 +267,6 @@ class WebUIService:
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
         return json_response({"deleted": True})
-
-    async def save_aliases(self):
-        try:
-            payload = await self._json_payload()
-            await self.server_binding.set_aliases(
-                str(payload.get("server") or ""),
-                self._parse_aliases(payload.get("aliases", [])),
-            )
-        except ValueError as exc:
-            return error_response(str(exc), status_code=400)
-        return json_response({"saved": True})
-
-    async def delete_aliases(self):
-        try:
-            payload = await self._json_payload()
-            server = str(payload.get("server") or "")
-            if not server.strip():
-                raise ValueError("标准区服名不能为空")
-            await self.server_binding.delete_aliases(server)
-        except ValueError as exc:
-            return error_response(str(exc), status_code=400)
-        return json_response({"deleted": True})
-
-    async def restore_aliases(self):
-        try:
-            restored = await self.server_binding.restore_default_aliases()
-        except (RuntimeError, ValueError) as exc:
-            return error_response(str(exc), status_code=500)
-        return json_response({"restored": restored})
 
     async def save_kungfu(self):
         try:
@@ -345,17 +328,6 @@ class WebUIService:
             return error_response(str(exc), status_code=400)
         return json_response({"deleted": True})
 
-    async def migrate_legacy_bilei(self):
-        try:
-            payload = await self._json_payload()
-            await self.bilei.migrate_legacy_record(
-                payload.get("id"),
-                payload.get("session_id"),
-            )
-        except ValueError as exc:
-            return error_response(str(exc), status_code=400)
-        return json_response({"migrated": True})
-
     async def save_cache_setting(self):
         try:
             payload = await self._json_payload()
@@ -374,7 +346,6 @@ class WebUIService:
             payload = await self._json_payload()
             await self.cache.set_limits(
                 payload.get("api_memory_max_mb"),
-                payload.get("api_max_entries"),
                 payload.get("image_max_mb"),
             )
         except ValueError as exc:

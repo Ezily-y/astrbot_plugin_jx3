@@ -3,27 +3,28 @@ const state = {
   session_isolation: true,
   bindings: [],
   subscriptions: [],
-  aliases: [],
   kungfu: [],
-  servers: [],
   events: {},
   free_event_actions: [],
   session_control: { mode: "all", entries: [] },
-  legacy_bilei: [],
+  features: {},
+  feature_catalog: [],
   teams: [],
   team_kungfu_icons: {},
   team_rule_sessions: [],
   team_rule_config: null,
-  token_stats: null,
+  token_stats: { lv1: null, lv2: null },
   cache: {
     defaults: { api: 300, image: 300 },
-    limits: { api_memory_max_mb: 16, api_max_entries: 1024, image_max_mb: 512 },
+    limits: { api_memory_max_mb: 16, image_max_mb: 512 },
     api: [],
+    api_categories: [],
     images: [],
+    image_categories: [],
     stats: {},
   },
 };
-const editing = { bindingSession: null, controlSession: null, aliasServer: null, kungfuPzid: null, subscriptionSession: null, teamRuleId: null };
+const editing = { controlSession: null, kungfuPzid: null, subscriptionSession: null, teamRuleId: null };
 const expandedTeamIds = new Set();
 let subscriptionSaving = false;
 const restoreConfirmationTimers = new WeakMap();
@@ -45,25 +46,37 @@ function formatBytes(value) {
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
-function renderTokenStats() {
-  const stats = state.token_stats;
-  byId("token-level").textContent = Number.isSafeInteger(stats?.level)
-    ? `LV.${stats.level}`
+function renderTokenSummary(prefix, stats) {
+  const configured = stats?.configured !== false;
+  byId(`token-${prefix}-level`).textContent =
+    configured && Number.isSafeInteger(stats?.level) ? `LV.${stats.level}` : "—";
+  byId(`token-${prefix}-used`).textContent = configured
+    ? formatUsageCount(stats?.used)
     : "—";
-  byId("token-used").textContent = formatUsageCount(stats?.used);
-  byId("token-remaining").textContent = formatUsageCount(stats?.remaining);
+  byId(`token-${prefix}-remaining`).textContent = configured
+    ? formatUsageCount(stats?.remaining)
+    : "—";
 
-  const status = byId("token-valid");
+  const status = byId(`token-${prefix}-valid`);
   status.classList.remove("token-status--valid", "token-status--invalid");
-  if (stats?.valid === true) {
+  status.removeAttribute("title");
+  if (!configured) {
+    status.textContent = "未配置";
+  } else if (stats?.valid === true) {
     status.textContent = "有效";
     status.classList.add("token-status--valid");
   } else if (stats?.valid === false) {
     status.textContent = "无效";
     status.classList.add("token-status--invalid");
+    if (stats?.reason) status.title = stats.reason;
   } else {
     status.textContent = "未获取";
   }
+}
+
+function renderTokenStats() {
+  renderTokenSummary("lv1", state.token_stats?.lv1);
+  renderTokenSummary("lv2", state.token_stats?.lv2);
 }
 
 function showToast(message, isError = false) {
@@ -130,77 +143,8 @@ function inlineAliasEditor(aliases, label, onSave, onCancel) {
   return { input, controls: [saveButton, cancelButton] };
 }
 
-function createServerSelect(selectedServer = "", label = "绑定区服") {
-  const select = document.createElement("select");
-  select.className = "inline-editor";
-  select.required = true;
-  select.setAttribute("aria-label", label);
-
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = "请选择标准区服";
-  placeholder.disabled = true;
-  placeholder.defaultSelected = true;
-  select.append(placeholder);
-
-  state.servers.forEach((server) => {
-    const option = document.createElement("option");
-    option.value = server;
-    option.textContent = server;
-    select.append(option);
-  });
-  select.value = state.servers.includes(selectedServer) ? selectedServer : "";
-  return select;
-}
-
-function inlineServerEditor(item, onSave, onCancel) {
-  const select = createServerSelect(item.server, `${item.session_id}的绑定区服`);
-  const saveButton = button("保存", "", async () => {
-    if (!select.reportValidity()) return;
-    select.disabled = true;
-    saveButton.disabled = true;
-    cancelButton.disabled = true;
-    const saved = await onSave(select.value);
-    if (!saved) {
-      select.disabled = false;
-      saveButton.disabled = false;
-      cancelButton.disabled = false;
-      select.focus();
-    }
-  });
-  const cancelButton = button("取消", "", onCancel);
-  select.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      saveButton.click();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      cancelButton.click();
-    }
-  });
-  queueMicrotask(() => select.focus());
-  return { select, controls: [saveButton, cancelButton] };
-}
-
 function bindingMap() {
   return new Map(state.bindings.map((item) => [item.session_id, item.server]));
-}
-
-function renderServerOptions() {
-  const select = byId("binding-server");
-  const currentValue = select.value;
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = "请选择标准区服";
-  placeholder.disabled = true;
-  placeholder.defaultSelected = true;
-  select.replaceChildren(placeholder, ...state.servers.map((server) => {
-    const option = document.createElement("option");
-    option.value = server;
-    option.textContent = server;
-    return option;
-  }));
-  select.value = state.servers.includes(currentValue) ? currentValue : "";
 }
 
 function renderSessionOptions() {
@@ -369,121 +313,21 @@ function renderBindings() {
     server.dataset.label = "绑定区服";
     actions.dataset.label = "操作";
     session.textContent = item.session_id;
+    server.textContent = item.server;
     actions.className = "actions";
-    if (editing.bindingSession === item.session_id) {
-      row.classList.add("is-editing");
-      const editor = inlineServerEditor(
-        item,
-        async (selectedServer) => {
-          editing.bindingSession = null;
-          const saved = await mutate(
-            "bindings/save",
-            { session_id: item.session_id, server: selectedServer },
-            "绑定信息已保存",
-          );
-          if (!saved) {
-            editing.bindingSession = item.session_id;
-            renderBindings();
-          }
-          return saved;
-        },
-        () => {
-          editing.bindingSession = null;
-          renderBindings();
-        },
-      );
-      server.append(editor.select);
-      actions.append(...editor.controls);
-    } else {
-      server.textContent = item.server;
-      actions.append(
-        button("编辑", "", () => {
-          editing.bindingSession = item.session_id;
-          renderBindings();
-        }),
-        button("解除绑定", "link-button--danger", async (event) => {
-          const control = event.currentTarget;
-          control.disabled = true;
-          const deleted = await mutate(
-            "bindings/delete",
-            { session_id: item.session_id },
-            "绑定已解除",
-          );
-          if (!deleted) control.disabled = false;
-        }),
-      );
-    }
+    actions.append(
+      button("解除绑定", "link-button--danger", async (event) => {
+        const control = event.currentTarget;
+        control.disabled = true;
+        const deleted = await mutate(
+          "bindings/delete",
+          { session_id: item.session_id },
+          "绑定已解除",
+        );
+        if (!deleted) control.disabled = false;
+      }),
+    );
     row.append(session, server, actions);
-    return row;
-  }));
-}
-
-function renderLegacyBilei() {
-  const records = state.legacy_bilei || [];
-  const body = byId("legacy-bilei-body");
-  byId("legacy-bilei-count").textContent = String(records.length);
-  if (!records.length) {
-    body.replaceChildren(emptyRow(7, "没有待迁移的旧避雷数据"));
-    return;
-  }
-
-  body.replaceChildren(...records.map((item) => {
-    const row = document.createElement("tr");
-    const id = document.createElement("td");
-    const name = document.createElement("td");
-    const note = document.createElement("td");
-    const time = document.createElement("td");
-    const user = document.createElement("td");
-    const target = document.createElement("td");
-    const actions = document.createElement("td");
-    id.dataset.label = "ID";
-    name.dataset.label = "避雷名称";
-    note.dataset.label = "避雷备注";
-    time.dataset.label = "时间";
-    user.dataset.label = "记录人";
-    target.dataset.label = "目标会话";
-    actions.dataset.label = "操作";
-    id.textContent = String(item.id);
-    name.textContent = item.name || "—";
-    note.textContent = item.text || "—";
-    note.className = "legacy-note-cell";
-    time.textContent = item.time || "—";
-    user.textContent = item.user || "—";
-    target.className = "legacy-session-cell";
-    actions.className = "actions";
-
-    const sessionInput = document.createElement("input");
-    sessionInput.className = "inline-editor";
-    sessionInput.maxLength = 512;
-    sessionInput.required = true;
-    sessionInput.setAttribute("list", "session-options");
-    sessionInput.setAttribute("aria-label", `避雷记录 ${item.id} 的目标会话`);
-    sessionInput.placeholder = "选择已有会话或直接输入";
-    target.append(sessionInput);
-
-    const migrateButton = button("迁移", "", async () => {
-      if (!sessionInput.reportValidity()) return;
-      sessionInput.disabled = true;
-      migrateButton.disabled = true;
-      const migrated = await mutate(
-        "bilei/legacy/migrate",
-        { id: item.id, session_id: sessionInput.value },
-        `避雷记录 ${item.id} 已迁移`,
-      );
-      if (!migrated) {
-        sessionInput.disabled = false;
-        migrateButton.disabled = false;
-        sessionInput.focus();
-      }
-    });
-    sessionInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        migrateButton.click();
-      }
-    });
-    actions.append(migrateButton);
-    row.append(id, name, note, time, user, target, actions);
     return row;
   }));
 }
@@ -612,71 +456,6 @@ function renderSubscriptions() {
   }));
 }
 
-function renderAliases() {
-  const body = byId("aliases-body");
-  const aliasesByServer = new Map(
-    state.aliases.map((item) => [item.server, item.aliases]),
-  );
-  const servers = [...new Set([
-    ...state.servers,
-    ...aliasesByServer.keys(),
-  ])].sort((left, right) => left.localeCompare(right, "zh-CN"));
-  if (!servers.length) {
-    body.replaceChildren(emptyRow(3, "暂无标准区服数据"));
-    return;
-  }
-  body.replaceChildren(...servers.map((serverName) => {
-    const item = {
-      server: serverName,
-      aliases: aliasesByServer.get(serverName) || [],
-    };
-    const row = document.createElement("tr");
-    const server = document.createElement("td");
-    const aliases = document.createElement("td");
-    const actions = document.createElement("td");
-    server.dataset.label = "标准区服名";
-    aliases.dataset.label = "别名";
-    actions.dataset.label = "操作";
-    server.textContent = item.server;
-    aliases.className = "alias-cell";
-    actions.className = "actions";
-    if (editing.aliasServer === item.server) {
-      row.classList.add("is-editing");
-      const editor = inlineAliasEditor(
-        item.aliases,
-        `${item.server}的区服别名`,
-        async (value) => {
-          editing.aliasServer = null;
-          const saved = await mutate(
-            "aliases/save",
-            { server: item.server, aliases: value },
-            "区服别名已保存",
-          );
-          if (!saved) {
-            editing.aliasServer = item.server;
-            renderAliases();
-          }
-          return saved;
-        },
-        () => {
-          editing.aliasServer = null;
-          renderAliases();
-        },
-      );
-      aliases.append(editor.input);
-      actions.append(...editor.controls);
-    } else {
-      aliases.textContent = aliasText(item.aliases);
-      actions.append(button("编辑", "", () => {
-        editing.aliasServer = item.server;
-        renderAliases();
-      }));
-    }
-    row.append(server, aliases, actions);
-    return row;
-  }));
-}
-
 function renderKungfu() {
   const body = byId("kungfu-body");
   byId("kungfu-options").replaceChildren(...state.kungfu.map((item) => {
@@ -761,16 +540,13 @@ function renderKungfu() {
 
 function cacheSettingRow(cacheType, item) {
   const row = document.createElement("tr");
-  const name = document.createElement("td");
   const ttl = document.createElement("td");
   const status = document.createElement("td");
   const actions = document.createElement("td");
-  name.dataset.label = cacheType === "api" ? "接口路径" : "图片指令";
+  const displayName = item.title || item.name;
   ttl.dataset.label = "缓存时间（秒）";
   status.dataset.label = "配置状态";
   actions.dataset.label = "操作";
-  name.textContent = item.name;
-  name.className = "cache-name-cell";
   actions.className = "actions";
 
   const input = document.createElement("input");
@@ -781,7 +557,7 @@ function cacheSettingRow(cacheType, item) {
   input.step = "1";
   input.required = true;
   input.value = String(item.ttl_seconds);
-  input.setAttribute("aria-label", `${item.name}缓存时间（秒）`);
+  input.setAttribute("aria-label", `${displayName}缓存时间（秒）`);
   ttl.append(input);
 
   const badge = document.createElement("span");
@@ -800,7 +576,7 @@ function cacheSettingRow(cacheType, item) {
     const saved = await mutate(
       "cache/settings/save",
       { cache_type: cacheType, cache_name: item.name, ttl_seconds: Number(input.value) },
-      `${item.name}缓存时间已保存`,
+      `${displayName}缓存时间已保存`,
     );
     if (!saved) {
       saveButton.disabled = false;
@@ -813,7 +589,7 @@ function cacheSettingRow(cacheType, item) {
     const saved = await mutate(
       "cache/settings/save",
       { cache_type: cacheType, cache_name: item.name, inherit: true },
-      `${item.name}已恢复默认时间`,
+      `${displayName}已恢复默认时间`,
     );
     if (!saved) {
       restoreButton.disabled = false;
@@ -825,7 +601,7 @@ function cacheSettingRow(cacheType, item) {
     const cleared = await mutate(
       "cache/item/clear",
       { cache_type: cacheType, cache_name: item.name },
-      `${item.name}缓存已清除，下次调用将重新生成`,
+      `${displayName}缓存已清除，下次调用将重新生成`,
     );
     if (!cleared) clearButton.disabled = false;
   });
@@ -837,44 +613,208 @@ function cacheSettingRow(cacheType, item) {
     }
   });
   actions.append(saveButton, restoreButton, clearButton);
-  row.append(name, ttl, status, actions);
+
+  if (cacheType === "api") {
+    const title = document.createElement("td");
+    title.dataset.label = "接口名称";
+    title.className = "cache-title-cell";
+    title.textContent = displayName;
+    const path = document.createElement("td");
+    path.dataset.label = "接口路径";
+    path.className = "cache-path-cell";
+    path.textContent = item.name;
+    row.append(title, path, ttl, status, actions);
+  } else {
+    const name = document.createElement("td");
+    name.dataset.label = "图片指令";
+    name.className = "cache-name-cell";
+    name.textContent = item.name;
+    row.append(name, ttl, status, actions);
+  }
   return row;
 }
 
-function renderCacheTable(cacheType) {
+function cacheItemMatches(item, filter, category) {
+  if (category && item.category !== category) return false;
+  if (!filter) return true;
+  const haystack = [item.name, item.title, item.category]
+    .filter(Boolean)
+    .join(" ")
+    .toLocaleLowerCase("zh-CN");
+  return haystack.includes(filter);
+}
+
+const CACHE_CATEGORY_COLUMNS = {
+  api: [
+    ["接口名称", ""],
+    ["接口路径", ""],
+    ["缓存时间（秒）", ""],
+    ["配置状态", ""],
+    ["操作", "actions"],
+  ],
+  image: [
+    ["图片指令", ""],
+    ["缓存时间（秒）", ""],
+    ["配置状态", ""],
+    ["操作", "actions"],
+  ],
+};
+
+const API_CACHE_COLLAPSED_KEY = "jx3.api-cache-collapsed.v1";
+const IMAGE_CACHE_COLLAPSED_KEY = "jx3.image-cache-collapsed.v1";
+
+function readCollapsedCategories(storageKey) {
+  try {
+    const value = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    return new Set(
+      Array.isArray(value) ? value.filter((item) => typeof item === "string") : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedCategories(storageKey, categories) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify([...categories]));
+  } catch {
+    // localStorage 不可用时只保留当前页面状态
+  }
+}
+
+function cacheCategoryGroup(group, items, cacheType, collapsed, storageKey) {
+  const details = document.createElement("details");
+  details.className = "cache-category";
+  details.dataset.category = group.name;
+  details.open = !collapsed.has(group.name);
+
+  const summary = document.createElement("summary");
+  const title = document.createElement("span");
+  title.className = "cache-category__title";
+  title.textContent = group.name;
+  const count = document.createElement("span");
+  count.className = "cache-category__count";
+  count.textContent = `${items.length} ${cacheType === "api" ? "个接口" : "条指令"}`;
+  summary.append(title, count);
+  summary.addEventListener("click", () => {
+    queueMicrotask(() => {
+      if (details.open) collapsed.delete(group.name);
+      else collapsed.add(group.name);
+      saveCollapsedCategories(storageKey, collapsed);
+    });
+  });
+
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const [label, className] of CACHE_CATEGORY_COLUMNS[cacheType]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    if (className) th.className = className;
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = document.createElement("tbody");
+  tbody.append(...items.map((item) => cacheSettingRow(cacheType, item)));
+  table.append(thead, tbody);
+  wrap.append(table);
+  details.append(summary, wrap);
+  return details;
+}
+
+function renderCategoryFilter(selectId, categories) {
+  const select = byId(selectId);
+  const current = select.value;
+  const options = [new Option("全部分类", "")];
+  for (const category of categories || []) {
+    options.push(new Option(`${category.name}（${category.count}）`, category.name));
+  }
+  select.replaceChildren(...options);
+  select.value = (categories || []).some((category) => category.name === current)
+    ? current
+    : "";
+}
+
+function renderApiCategoryFilter() {
+  renderCategoryFilter("api-cache-category", state.cache?.api_categories);
+}
+
+function renderImageCategoryFilter() {
+  renderCategoryFilter("image-cache-category", state.cache?.image_categories);
+}
+
+function renderCacheCategoryTable(cacheType) {
   const isApi = cacheType === "api";
-  const items = isApi ? state.cache.api : state.cache.images;
+  const items = (isApi ? state.cache?.api : state.cache?.images) || [];
   const filter = byId(isApi ? "api-cache-filter" : "image-cache-filter")
     .value.trim().toLocaleLowerCase("zh-CN");
-  const visible = items.filter((item) => item.name.toLocaleLowerCase("zh-CN").includes(filter));
-  const body = byId(isApi ? "api-cache-settings-body" : "image-cache-settings-body");
-  body.replaceChildren(...(
-    visible.length
-      ? visible.map((item) => cacheSettingRow(cacheType, item))
-      : [emptyRow(4, filter ? "没有匹配的缓存项目" : "暂无缓存项目")]
-  ));
+  const category = byId(isApi ? "api-cache-category" : "image-cache-category").value;
+  const categories = isApi
+    ? state.cache?.api_categories
+    : state.cache?.image_categories;
+  const groups = categories?.length
+    ? categories
+    : [...new Set(items.map((item) => item.category))]
+        .filter(Boolean)
+        .map((name) => ({
+          name,
+          count: items.filter((item) => item.category === name).length,
+        }));
+  const collapsed = readCollapsedCategories(
+    isApi ? API_CACHE_COLLAPSED_KEY : IMAGE_CACHE_COLLAPSED_KEY,
+  );
+  const nodes = [];
+  for (const group of groups) {
+    if (category && group.name !== category) continue;
+    const groupItems = items.filter(
+      (item) => item.category === group.name && cacheItemMatches(item, filter, category),
+    );
+    if (!groupItems.length) continue;
+    const details = cacheCategoryGroup(
+      group,
+      groupItems,
+      cacheType,
+      collapsed,
+      isApi ? API_CACHE_COLLAPSED_KEY : IMAGE_CACHE_COLLAPSED_KEY,
+    );
+    // 搜索或分类筛选时强制展开，避免匹配项被折叠隐藏。
+    if (filter || category) details.open = true;
+    nodes.push(details);
+  }
+  if (!nodes.length) {
+    const empty = document.createElement("p");
+    empty.className = "cache-empty";
+    empty.textContent = filter || category ? "没有匹配的缓存项目" : "暂无缓存项目";
+    nodes.push(empty);
+  }
+  byId(isApi ? "api-cache-groups" : "image-cache-groups").replaceChildren(...nodes);
+}
+
+function renderCacheTable(cacheType) {
+  renderCacheCategoryTable(cacheType);
 }
 
 function renderCache() {
-  const cache = state.cache || { defaults: {}, limits: {}, api: [], images: [], stats: {} };
+  const cache = state.cache || { defaults: {}, limits: {}, api: [], api_categories: [], images: [], image_categories: [], stats: {} };
   const stats = cache.stats || {};
   const apiDefault = cache.defaults?.api ?? 300;
   const imageDefault = cache.defaults?.image ?? 600;
   const memoryLimitMb = cache.limits?.api_memory_max_mb ?? 16;
-  const apiEntryLimit = cache.limits?.api_max_entries ?? stats.api_entry_limit ?? 256;
   const imageLimitMb = cache.limits?.image_max_mb ?? 512;
-  byId("api-cache-count").textContent = `${stats.api_count || 0} / ${apiEntryLimit} 条`;
-  byId("api-cache-size").textContent = formatBytes(stats.api_size_bytes);
+  byId("api-cache-count").textContent = `${stats.api_count || 0} 条`;
+  byId("api-cache-size").textContent = `${formatBytes(stats.api_size_bytes)} / ${formatBytes(stats.api_memory_limit_bytes)}`;
   byId("image-cache-count").textContent = `${stats.image_count || 0} 张`;
   byId("image-cache-size").textContent = `${formatBytes(stats.image_size_bytes)} / ${formatBytes(stats.image_limit_bytes)}`;
   byId("api-default-ttl").value = String(apiDefault);
   byId("image-default-ttl").value = String(imageDefault);
   byId("api-memory-size-limit").value = String(memoryLimitMb);
-  byId("api-entry-limit").value = String(apiEntryLimit);
   byId("image-size-limit").value = String(imageLimitMb);
-  byId("api-memory-summary").textContent = `${formatBytes(stats.api_memory_size_bytes)} / ${formatBytes(stats.api_memory_limit_bytes)}`;
-  byId("api-memory-count").textContent = `${stats.api_memory_count || 0} 条，最久未使用优先淘汰`;
-  byId("cache-default-summary").textContent = `${apiDefault} / ${imageDefault} 秒`;
+  byId("api-default-summary").textContent = `${apiDefault} 秒`;
+  byId("image-default-summary").textContent = `${imageDefault} 秒`;
+  renderApiCategoryFilter();
+  renderImageCategoryFilter();
   renderCacheTable("api");
   renderCacheTable("image");
 }
@@ -1436,14 +1376,12 @@ function renderTeams() {
 
 function render() {
   renderTokenStats();
-  renderServerOptions();
   renderSessionOptions();
   renderSessionControl();
-  renderLegacyBilei();
   renderBindings();
   renderSubscriptions();
-  renderAliases();
   renderKungfu();
+  renderFeatures();
   renderCache();
   renderTeamRuleScopeOptions();
   renderTeamRuleTargets(byId("team-rule-target").value);
@@ -1451,8 +1389,323 @@ function render() {
   renderTeams();
 }
 
+/* ----- 功能开关 ----- */
+
+function featureCatalog() {
+  return state.feature_catalog || [];
+}
+
+const FEATURE_COLLAPSED_KEY = "jx3.feature-sections-collapsed.v1";
+
+function readCollapsedFeatureSections() {
+  try {
+    const value = JSON.parse(localStorage.getItem(FEATURE_COLLAPSED_KEY) || "[]");
+    return new Set(Array.isArray(value) ? value.filter((key) => typeof key === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedFeatureSections(sections) {
+  try {
+    localStorage.setItem(FEATURE_COLLAPSED_KEY, JSON.stringify([...sections]));
+  } catch {
+    // 页面仍可正常收起；浏览器禁用存储时只是不跨刷新记忆。
+  }
+}
+
+function commandInputs(groupKey) {
+  return [...document.querySelectorAll(`#feature-grid input[data-group="${groupKey}"]`)];
+}
+
+function sectionInputs(sectionKey) {
+  return [...document.querySelectorAll(`#feature-grid input[data-section="${sectionKey}"]`)];
+}
+
+function updateGroupMaster(groupKey) {
+  const inputs = commandInputs(groupKey);
+  const on = inputs.filter((input) => input.checked).length;
+  const master = document.querySelector(`#feature-grid input[data-master="${groupKey}"]`);
+  if (master) {
+    master.checked = on === inputs.length && inputs.length > 0;
+    master.indeterminate = on > 0 && on < inputs.length;
+  }
+  const count = document.querySelector(`#feature-grid [data-count="${groupKey}"]`);
+  if (count) count.textContent = `${on} / ${inputs.length}`;
+  const card = document.querySelector(`#feature-grid .feature-card[data-group="${groupKey}"]`);
+  if (card) card.classList.toggle("is-on", on === inputs.length && inputs.length > 0);
+}
+
+function updateSectionMaster(sectionKey) {
+  const inputs = sectionInputs(sectionKey);
+  const on = inputs.filter((input) => input.checked).length;
+  const master = document.querySelector(`#feature-grid input[data-section-master="${sectionKey}"]`);
+  if (master) {
+    master.checked = on === inputs.length && inputs.length > 0;
+    master.indeterminate = on > 0 && on < inputs.length;
+  }
+  const count = document.querySelector(`#feature-grid [data-section-count="${sectionKey}"]`);
+  if (count) count.textContent = `${on} / ${inputs.length}`;
+  const section = document.querySelector(`#feature-grid .feature-section[data-section="${sectionKey}"]`);
+  if (section) section.classList.toggle("is-on", on === inputs.length && inputs.length > 0);
+}
+
+function updateFeatureSummary() {
+  const summary = byId("feature-summary");
+  if (!summary) return;
+  const inputs = document.querySelectorAll("#feature-grid input[data-group]");
+  const on = [...inputs].filter((input) => input.checked).length;
+  summary.textContent = `已启用 ${on} / ${inputs.length} 条指令`;
+}
+
+function syncGroup(groupKey, checked) {
+  commandInputs(groupKey).forEach((input) => {
+    if (!input.disabled) input.checked = checked;
+  });
+  const group = featureCatalog().find((item) => item.key === groupKey);
+  updateGroupMaster(groupKey);
+  if (group) updateSectionMaster(group.section);
+  updateFeatureSummary();
+}
+
+function syncSection(sectionKey, checked) {
+  sectionInputs(sectionKey).forEach((input) => {
+    if (!input.disabled) input.checked = checked;
+  });
+  featureCatalog()
+    .filter((group) => group.section === sectionKey)
+    .forEach((group) => updateGroupMaster(group.key));
+  updateSectionMaster(sectionKey);
+  updateFeatureSummary();
+}
+
+function createFeatureCard(group) {
+  const card = document.createElement("div");
+  card.className = "feature-card";
+  card.dataset.group = group.key;
+
+  const masterLabel = document.createElement("label");
+  masterLabel.className = "feature-card__master";
+  const master = document.createElement("input");
+  master.type = "checkbox";
+  master.dataset.master = group.key;
+  master.checked = group.enabled_count === group.total_count;
+  master.indeterminate = group.enabled_count > 0 && group.enabled_count < group.total_count;
+  master.addEventListener("change", () => syncGroup(group.key, master.checked));
+  masterLabel.append(master, document.createTextNode(" 全选"));
+
+  const head = document.createElement("div");
+  head.className = "feature-card__head";
+  if (group.name !== group.section_name) {
+    const title = document.createElement("strong");
+    title.textContent = group.name;
+    head.append(title);
+  }
+  if (group.cost) {
+    const cost = document.createElement("span");
+    cost.className = "feature-card__cost";
+    cost.textContent = group.cost;
+    head.append(cost);
+  }
+  const count = document.createElement("span");
+  count.className = "feature-card__count";
+  count.dataset.count = group.key;
+  count.textContent = `${group.enabled_count} / ${group.total_count}`;
+  head.append(count);
+
+  const body = document.createElement("div");
+  body.className = "feature-card__body";
+  if (group.name !== group.section_name) {
+    const desc = document.createElement("p");
+    desc.className = "feature-card__desc";
+    desc.textContent = group.description || "";
+    body.append(desc);
+  }
+
+  const commands = document.createElement("div");
+  commands.className = "feature-card__commands";
+  group.commands.forEach((command) => {
+    const row = document.createElement("label");
+    row.className = "feature-command";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.dataset.group = group.key;
+    input.dataset.section = group.section;
+    input.dataset.command = command.name;
+    input.checked = command.enabled;
+    input.addEventListener("change", () => {
+      updateGroupMaster(group.key);
+      updateSectionMaster(group.section);
+      updateFeatureSummary();
+    });
+    const name = document.createElement("span");
+    name.textContent = command.name;
+    row.append(input, name);
+    commands.append(row);
+  });
+
+  body.append(head, commands);
+
+  if (group.name === group.section_name) {
+    card.append(body);
+  } else {
+    card.append(masterLabel, body);
+  }
+  card.classList.toggle("is-on", group.enabled_count === group.total_count && group.total_count > 0);
+  return card;
+}
+
+function renderFeatureGrid(containerId) {
+  const container = byId(containerId);
+  if (!container) return;
+  const catalog = featureCatalog();
+  container.replaceChildren();
+  if (!catalog.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "功能开关数据加载中…";
+    container.append(empty);
+    return;
+  }
+
+  const sections = new Map();
+  const collapsedSections = readCollapsedFeatureSections();
+  catalog.forEach((group) => {
+    if (!sections.has(group.section)) {
+      sections.set(group.section, {
+        key: group.section,
+        name: group.section_name,
+        description: group.section_description,
+        groups: [],
+      });
+    }
+    sections.get(group.section).groups.push(group);
+  });
+
+  sections.forEach((section) => {
+    const sectionNode = document.createElement("section");
+    sectionNode.className = "feature-section";
+    sectionNode.dataset.section = section.key;
+
+    const header = document.createElement("div");
+    header.className = "feature-section__header";
+    const heading = document.createElement("button");
+    heading.type = "button";
+    heading.className = "feature-section__heading";
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "feature-section__eyebrow";
+    eyebrow.textContent = section.key === "local" ? "插件增强" : "JX3API 分类";
+    const title = document.createElement("strong");
+    title.textContent = section.name;
+    const desc = document.createElement("span");
+    desc.className = "feature-section__desc";
+    desc.textContent = section.description || "";
+    heading.append(eyebrow, title, desc);
+
+    const master = document.createElement("input");
+    master.type = "checkbox";
+    master.dataset.sectionMaster = section.key;
+    const total = section.groups.reduce((sum, group) => sum + group.total_count, 0);
+    const enabled = section.groups.reduce((sum, group) => sum + group.enabled_count, 0);
+    master.checked = enabled === total && total > 0;
+    master.indeterminate = enabled > 0 && enabled < total;
+    master.addEventListener("change", () => syncSection(section.key, master.checked));
+    const masterLabel = document.createElement("label");
+    masterLabel.className = "feature-section__master";
+    const count = document.createElement("span");
+    count.dataset.sectionCount = section.key;
+    count.textContent = `${enabled} / ${total}`;
+    masterLabel.append(master, document.createTextNode(" 全选"), count);
+
+    const grid = document.createElement("div");
+    grid.className = "feature-card-grid";
+    grid.classList.toggle("is-single", section.groups.length === 1);
+    grid.id = `feature-section-${section.key}`;
+    const collapsed = collapsedSections.has(section.key);
+    grid.hidden = collapsed;
+    grid.append(...section.groups.map(createFeatureCard));
+
+    heading.dataset.sectionToggle = section.key;
+    heading.setAttribute("aria-controls", grid.id);
+    heading.setAttribute("aria-expanded", String(!collapsed));
+    heading.setAttribute("aria-label", `${collapsed ? "展开" : "收起"}${section.name}`);
+    heading.title = collapsed ? "点击展开" : "点击收起";
+    heading.addEventListener("click", () => {
+      const nextCollapsed = !sectionNode.classList.contains("is-collapsed");
+      sectionNode.classList.toggle("is-collapsed", nextCollapsed);
+      grid.hidden = nextCollapsed;
+      heading.setAttribute("aria-expanded", String(!nextCollapsed));
+      heading.setAttribute("aria-label", `${nextCollapsed ? "展开" : "收起"}${section.name}`);
+      heading.title = nextCollapsed ? "点击展开" : "点击收起";
+      const current = readCollapsedFeatureSections();
+      if (nextCollapsed) current.add(section.key);
+      else current.delete(section.key);
+      saveCollapsedFeatureSections(current);
+    });
+    header.addEventListener("click", (event) => {
+      if (event.target.closest("label, input, button, a")) return;
+      heading.click();
+    });
+    header.append(heading, masterLabel);
+    sectionNode.append(header, grid);
+    sectionNode.classList.toggle("is-on", enabled === total && total > 0);
+    sectionNode.classList.toggle("is-collapsed", collapsed);
+    container.append(sectionNode);
+  });
+}
+
+function renderFeatures() {
+  renderFeatureGrid("feature-grid");
+  updateFeatureSummary();
+}
+
+function collectFeatureSelection() {
+  const selected = {};
+  document.querySelectorAll("#feature-grid input[data-group]").forEach((input) => {
+    const group = input.dataset.group;
+    if (!selected[group]) selected[group] = {};
+    selected[group][input.dataset.command] = input.checked;
+  });
+  return selected;
+}
+
+function applyFeaturePreset(checked) {
+  document.querySelectorAll("#feature-grid input[data-group]").forEach((input) => {
+    input.checked = checked;
+  });
+  const catalog = featureCatalog();
+  catalog.forEach((group) => updateGroupMaster(group.key));
+  [...new Set(catalog.map((group) => group.section))]
+    .forEach((sectionKey) => updateSectionMaster(sectionKey));
+  updateFeatureSummary();
+}
+
+async function loadFeatures() {
+  const data = await bridge.apiGet("features/status");
+  state.features = data.features || {};
+  state.feature_catalog = data.feature_catalog || [];
+}
+
+async function saveFeatures() {
+  const button = byId("feature-save");
+  if (button) button.disabled = true;
+  try {
+    await bridge.apiPost("features/save", { features: collectFeatureSelection() });
+    await loadFeatures();
+    renderFeatures();
+    showToast("功能开关已保存并生效");
+  } catch (error) {
+    showToast(error?.message || "保存失败", true);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function loadData() {
-  const data = await bridge.apiGet("dashboard");
+  const [data] = await Promise.all([
+    bridge.apiGet("dashboard"),
+    loadFeatures(),
+  ]);
   Object.assign(state, data);
   render();
 }
@@ -1576,15 +1829,6 @@ byId("subscription-form").addEventListener("submit", async (event) => {
   }
 });
 
-byId("binding-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const saved = await mutate("bindings/save", {
-    session_id: byId("binding-session").value,
-    server: byId("binding-server").value,
-  }, "绑定信息已保存");
-  if (saved) event.currentTarget.reset();
-});
-
 document.querySelectorAll('input[name="control_mode"]').forEach((input) => {
   input.addEventListener("change", () => {
     updateModeSelection(input.value);
@@ -1693,16 +1937,6 @@ byId("team-delete-all").addEventListener("click", async (event) => {
   );
 });
 
-byId("restore-aliases").addEventListener("click", async (event) => {
-  await restoreDefaults(
-    event.currentTarget,
-    "aliases/restore",
-    "再次点击按钮，确认使用内置 JSON 覆盖当前全部区服别名",
-    "区服别名已恢复默认",
-    () => { editing.aliasServer = null; },
-  );
-});
-
 byId("restore-kungfu").addEventListener("click", async (event) => {
   await restoreDefaults(
     event.currentTarget,
@@ -1714,49 +1948,77 @@ byId("restore-kungfu").addEventListener("click", async (event) => {
 });
 
 byId("api-cache-filter").addEventListener("input", () => renderCacheTable("api"));
+byId("api-cache-category").addEventListener("change", () => renderCacheTable("api"));
 byId("image-cache-filter").addEventListener("input", () => renderCacheTable("image"));
+byId("image-cache-category").addEventListener("change", () => renderCacheTable("image"));
 
-byId("cache-default-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const submit = event.currentTarget.querySelector('button[type="submit"]');
-  submit.disabled = true;
+function currentCacheLimits() {
+  const limits = state.cache?.limits || {};
+  return {
+    api_memory_max_mb: limits.api_memory_max_mb ?? 16,
+    image_max_mb: limits.image_max_mb ?? 512,
+  };
+}
+
+async function saveCacheDefaults(form, cacheType, inputId, successMessage) {
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = true;
   try {
     await bridge.apiPost("cache/settings/save", {
-      cache_type: "api",
+      cache_type: cacheType,
       cache_name: "*",
-      ttl_seconds: Number(byId("api-default-ttl").value),
-    });
-    await bridge.apiPost("cache/settings/save", {
-      cache_type: "image",
-      cache_name: "*",
-      ttl_seconds: Number(byId("image-default-ttl").value),
+      ttl_seconds: Number(byId(inputId).value),
     });
     await loadData();
-    showToast("默认缓存时间已保存");
+    showToast(successMessage);
   } catch (error) {
     showToast(error?.message || "默认缓存时间保存失败", true);
   } finally {
-    submit.disabled = false;
+    if (submit) submit.disabled = false;
   }
+}
+
+byId("api-cache-default-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveCacheDefaults(event.currentTarget, "api", "api-default-ttl", "接口默认缓存时间已保存");
+});
+byId("image-cache-default-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveCacheDefaults(event.currentTarget, "image", "image-default-ttl", "图片默认缓存时间已保存");
 });
 
-byId("cache-limit-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const submit = event.currentTarget.querySelector('button[type="submit"]');
-  submit.disabled = true;
+async function saveCacheLimits(form, payload, successMessage) {
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = true;
   try {
-    await bridge.apiPost("cache/limits/save", {
-      api_memory_max_mb: Number(byId("api-memory-size-limit").value),
-      api_max_entries: Number(byId("api-entry-limit").value),
-      image_max_mb: Number(byId("image-size-limit").value),
-    });
+    await bridge.apiPost("cache/limits/save", { ...currentCacheLimits(), ...payload });
     await loadData();
-    showToast("缓存容量限制已保存并立即生效");
+    showToast(successMessage);
   } catch (error) {
     showToast(error?.message || "缓存容量限制保存失败", true);
   } finally {
-    submit.disabled = false;
+    if (submit) submit.disabled = false;
   }
+}
+
+byId("api-cache-limit-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveCacheLimits(
+    event.currentTarget,
+    {
+      api_memory_max_mb: Number(byId("api-memory-size-limit").value),
+    },
+    "接口缓存容量限制已保存并立即生效",
+  );
+});
+
+byId("image-cache-limit-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveCacheLimits(
+    event.currentTarget,
+    { image_max_mb: Number(byId("image-size-limit").value) },
+    "图片缓存容量限制已保存并立即生效",
+  );
 });
 
 async function clearCache(cacheType, control) {
@@ -1792,6 +2054,10 @@ byId("refresh").addEventListener("click", async (event) => {
     control.disabled = false;
   }
 });
+
+byId("feature-select-all").addEventListener("click", () => applyFeaturePreset(true));
+byId("feature-clear-all").addEventListener("click", () => applyFeaturePreset(false));
+byId("feature-save").addEventListener("click", saveFeatures);
 
 await bridge.ready();
 try {

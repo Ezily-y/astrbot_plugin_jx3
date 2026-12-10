@@ -29,17 +29,19 @@ class MessageBuilder:
     IMAGE_RENDER_HANDLERS = frozenset(
         {
             "helps", "richangyuche", "qiongyewei", "pifenghui", "yunchongshe",
-            "chutianshe", "guanaishouling", "zhenyingevent", "yanhuachaxun",
+            "chutianshe", "yanhuachaxun",
             "zhanji", "mingjianpaihang", "mingjiantongji", "kuafumingjian",
             "wulinzhengba", "bukairongyu", "jianghulangke", "juedoutiaozhan",
-            "banghuipaihang", "zhenyingpaihang", "qitapaihang", "shilianpaixing",
+            "banghuipaihang", "zhenyingpaihang", "gerenpaihang", "shilianpaixing",
+            "judiangongxian", "juejingzhanchang",
             "zhengyingpaimai", "dilujilu", "jinjia", "wujia", "chengbeng",
-            "bangzhanjilu", "shapan", "zhueevent", "qiyuhuizong", "weizuoqiyu",
+            "bangzhanjilu", "shapan", "zhueevent", "qiyuhuizong",
             "jinqiqiyu", "juesheqiyu", "qiyutongji", "qiyugonglue", "jingnai",
-            "baizhan", "chengjiu", "zilipaixing", "jineng", "qixue", "liaotian",
-            "xiaoyao", "huajia", "zhuangshi", "qiwu", "baishi", "shoutu",
-            "tuanduizhaomu", "tuanzhang", "tuanpai", "zhuangtai", "fubeng",
-            "diaoluo", "hong", "zili", "jiaoyihang", "bilei_all", "bilei_select",
+            "baizhan", "miaoshang", "dunchong", "zilipaixing",
+            "jineng", "qixue", "liaotian",
+            "xiaoyao", "huajia", "baishi", "shoutu",
+            "tuanduizhaomu", "tuanzhang", "tuanpai", "zhuangtai", "team_view",
+            "diaoluo", "fuben_diaoluo", "moniheiben", "hong", "zili", "jiaoyihang", "bilei_all", "bilei_select",
             "shuxing", "zhuangbei",
         }
     )
@@ -195,23 +197,29 @@ class MessageBuilder:
         disable_cache: bool = False,
     ) -> str:
         """命中时返回持久化图片，未命中时渲染一次并写入缓存。"""
-        effective_cache_name = "" if disable_cache else cache_name or (
+        effective_cache_name = cache_name or (
             self.cache.current_command() if self.cache else ""
         )
         options = self._build_render_options(render_options)
-        cache_key = cache_key_override
-        if self.cache and effective_cache_name:
-            if not cache_key:
-                cache_key = self.cache.build_image_key(
-                    effective_cache_name,
-                    template,
-                    render_data,
-                    options,
-                    source_signature=source_signature,
-                    variant_signature=(
-                        variant_signature or self.cache.current_command_signature()
-                    ),
-                )
+        cache_enabled = bool(
+            self.cache
+            and not disable_cache
+            and effective_cache_name
+            and self.cache.get_ttl("image", effective_cache_name) > 0
+        )
+        cache_key = cache_key_override if cache_enabled else ""
+        if cache_enabled and not cache_key:
+            cache_key = self.cache.build_image_key(
+                effective_cache_name,
+                template,
+                render_data,
+                options,
+                source_signature=source_signature,
+                variant_signature=(
+                    variant_signature or self.cache.current_command_signature()
+                ),
+            )
+        if cache_key:
             cached_path = await self.cache.get_image(cache_key, effective_cache_name)
             if cached_path:
                 return str(cached_path)
@@ -238,7 +246,7 @@ class MessageBuilder:
                     return str(saved_path)
             return rendered_path
 
-        if not self.cache or not cache_key:
+        if not cache_key:
             return await render_and_save()
         if cache_lock_held:
             return await render_and_save()
@@ -298,19 +306,15 @@ class MessageBuilder:
         render_options: dict | None = None,
         cache_name: str = "",
         cache_variant: str = "",
-        disable_cache: bool = False,
     ):
         """最终将数据渲染成图片发送"""
         try:
-            if disable_cache:
-                effective_cache_name, request_key = "", ""
-            else:
-                effective_cache_name, request_key = self._image_request_identity(
-                    event,
-                    cache_name,
-                    render_options,
-                    cache_variant,
-                )
+            effective_cache_name, request_key = self._image_request_identity(
+                event,
+                cache_name,
+                render_options,
+                cache_variant,
+            )
             data = None
             image_path = ""
 
@@ -332,7 +336,6 @@ class MessageBuilder:
                     cache_key_override=request_key,
                     cache_lock_held=cache_lock_held,
                     data_time=self._format_data_time(data),
-                    disable_cache=disable_cache,
                 )
 
             if self.cache and request_key:
@@ -408,20 +411,6 @@ class MessageBuilder:
             await event.send(event.plain_result(
                 "团队图片本地生成失败，请检查 Playwright 和 Chromium 安装及插件日志。"
             ))
-
-
-    async def image_msg(self, event: AstrMessageEvent, action):
-        """最终将数据整理成图片发送"""
-        data = await action()
-        try:
-            if data["code"] == 200:
-                await event.send(event.image_result(data["data"])) 
-            else:
-                await event.send(event.plain_result(data["msg"])) 
-
-        except Exception as e:
-            logger.error(f"功能函数执行错误: {e}")
-            await event.send(event.plain_result("猪脑过载，请稍后再试")) 
 
 
     async def plain_chain(self, event: AstrMessageEvent, action):
@@ -647,10 +636,6 @@ class MessageBuilder:
         """ 楚天社 """
         return await self.T2I_image_msg(event, lambda: self.jx3api.xingxiashijian("楚天社"))
 
-    async def  guanaishouling(self, event: AstrMessageEvent):
-        """ 关隘首领"""
-        return await self.T2I_image_msg(event, self.jx3api.guanaishouling)
-
     async def  benrichitu(self, event: AstrMessageEvent):
         """ 本日赤兔"""
         return await self.plain_msg(event, self.jx3api.benrichitu)
@@ -658,10 +643,6 @@ class MessageBuilder:
     async def  benzhouchitu(self, event: AstrMessageEvent):
         """ 本周赤兔"""
         return await self.plain_msg(event, self.jx3api.benzhouchitu)
-
-    async def  zhenyingevent(self, event: AstrMessageEvent, name:str = ""):
-        """ 阵营事件 阵营"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.zhenyingevent(name,50))
 
     async def yanhuachaxun(self, event: AstrMessageEvent, server: str, name: str = "", limit: int = 50):
         """ 烟花 服务器 角色 条数"""
@@ -744,12 +725,28 @@ class MessageBuilder:
             lambda selected: self.jx3api.rank_statistical_select(server,selected,),
         )
 
-    async def qitapaihang(self, event: AstrMessageEvent, server: str):
-        """其他排行 服务器。"""
+    async def gerenpaihang(self, event: AstrMessageEvent, server: str):
+        """个人排行 服务器。"""
         return await self.handler_plain_image_msg(
             event,
-            lambda: self.jx3api.qita_rank_menu(),
+            lambda: self.jx3api.geren_rank_menu(),
             lambda selected: self.jx3api.rank_statistical_select(server,selected,),
+        )
+
+    async def judiangongxian(self, event: AstrMessageEvent, server: str):
+        """据点贡献 服务器。"""
+        return await self.handler_plain_image_msg(
+            event,
+            lambda: self.jx3api.judiangongxian_menu(),
+            lambda selected: self.jx3api.judiangongxian_select(server, selected),
+        )
+
+    async def juejingzhanchang(self, event: AstrMessageEvent, server: str):
+        """绝境战场 服务器。"""
+        return await self.handler_plain_image_msg(
+            event,
+            lambda: self.jx3api.juejingzhanchang_menu(),
+            lambda selected: self.jx3api.juejingzhanchang_select(server, selected),
         )
 
     async def  shilianpaixing(self, event: AstrMessageEvent, server: str , kungfu: str):
@@ -772,9 +769,9 @@ class MessageBuilder:
         """ 物价 外观名称 服务器"""    
         return await self.T2I_image_msg(event, lambda: self.jx3api.wujia(Name, server)) 
 
-    async def  chengbeng(self, event: AstrMessageEvent, server: str ,Name: str ,source : int = 0):
-        """ 成本 服务器 物品名称 """    
-        return await self.T2I_image_msg(event, lambda: self.jx3api.chengbeng(Name, server,source)) 
+    async def  chengbeng(self, event: AstrMessageEvent, server: str ,Name: str):
+        """ 成本 服务器 物品名称（成品名、配方名或完整物品编号） """
+        return await self.T2I_image_msg(event, lambda: self.jx3api.chengbeng(server, Name))
 
     async def  kanhao(self, event: AstrMessageEvent,id: str):
         """ 看号 万宝楼编号 """    
@@ -801,7 +798,7 @@ class MessageBuilder:
 
         Args:
             event: Message event receiving the rendered image.
-            server: Server name after session binding and alias resolution.
+            server: Official server name after session binding and resolution.
             name: Role name to query.
         """
         return await self.T2I_image_msg(
@@ -813,7 +810,7 @@ class MessageBuilder:
 
         Args:
             event: Message event starting the two-round session.
-            server: Server name after session binding and alias resolution.
+            server: Official server name after session binding and resolution.
             name: Role name whose equipment records are queried.
         """
         return await self.handler_plain_image_msg(
@@ -838,10 +835,6 @@ class MessageBuilder:
         """ 汇总 服务器 天数 """
         return await self.T2I_image_msg(event, lambda: self.jx3api.qiyuhuizong(server, num))
 
-    async def  weizuoqiyu(self, event: AstrMessageEvent,server: str, name: str, ):
-        """ 未出 服务器 角色 """
-        return await self.T2I_image_msg(event, lambda: self.jx3api.weizuoqiyu(server,name))
-
     async def  jinqiqiyu(self, event: AstrMessageEvent,server: str, limit: int = 20):
         """ 近期 服务器 数量"""
         return await self.T2I_image_msg(event, lambda: self.jx3api.jinqiqiyu(server,limit))
@@ -861,18 +854,22 @@ class MessageBuilder:
     async def  jingnai(self, event: AstrMessageEvent, server: str, name: str):
         """ 精耐 服务器 角色 """
         return await self.T2I_image_msg(event, lambda: self.jx3api.jingnai(name, server))
+
+    async def  dunchong(self, event: AstrMessageEvent, server: str):
+        """ 蹲宠 服务器 """
+        return await self.T2I_image_msg(event, lambda: self.jx3api.dunchong(server))
     
     async def  baizhan(self, event: AstrMessageEvent):
         """ 百战"""
         return await self.T2I_image_msg(event, self.jx3api.baizhan)
-    
-    async def  chengjiu(self, event: AstrMessageEvent, server:str, role:str, name:str):
-        """ 成就 服务器 角色 成就"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.chengjiuchaxun(server,role,name))
 
     async def  jueshe(self, event: AstrMessageEvent,server: str, name: str):
         """ 角色 服务器 名称 """
-        return await self.plain_msg(event, lambda: self.jx3api.jueshe(server, name, 1))
+        return await self.plain_msg(event, lambda: self.jx3api.jueshe(server, name))
+
+    async def  juesezaixian(self, event: AstrMessageEvent, server: str, name: str):
+        """ 在线 服务器 角色 """
+        return await self.plain_msg(event, lambda: self.jx3api.role_online(server, name))
 
     async def  zhenyan(self, event: AstrMessageEvent, kungfu: str):
         """ 阵眼 心法"""
@@ -888,11 +885,11 @@ class MessageBuilder:
 
     async def  jineng(self, event: AstrMessageEvent, kungfu: str):
         """ 技能 心法"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.jineng(kungfu,0))
+        return await self.T2I_image_msg(event, lambda: self.jx3api.jineng(kungfu))
 
     async def  qixue(self, event: AstrMessageEvent, kungfu: str):
         """ 奇穴 心法"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.qixue(kungfu,0))
+        return await self.T2I_image_msg(event, lambda: self.jx3api.qixue(kungfu))
 
     async def  liaotian(self, event: AstrMessageEvent, server:str, name: str, limit:int = 20, page:int = 1):
         """ 发言 服务器 角色 条数 页数"""
@@ -913,14 +910,6 @@ class MessageBuilder:
     async def  huajia(self, event: AstrMessageEvent,  server: str, name: str= "" , map: str= ""):
         """ 花价 服务器 名称 地图"""
         return await self.T2I_image_msg(event, lambda: self.jx3api.huajia(server,name,map))
-
-    async def  zhuangshi(self, event: AstrMessageEvent,  name: str):
-        """ 装饰 名称"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.zhuangshi(name))
-
-    async def  qiwu(self, event: AstrMessageEvent,  name: str):
-        """ 器物 地图名称"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.qiwu(name))
 
     async def  baishi(self, event: AstrMessageEvent, server: str, keyword: str = ""):
         """ 拜师 服务器 关键词 """
@@ -1018,13 +1007,28 @@ class MessageBuilder:
         """ 解密"""
         return await self.plain_msg(event, self.jx3api.jiemi)
 
-    async def  fubeng(self, event: AstrMessageEvent, server:str, name:str):
-        """ 副本"""
-        return await self.T2I_image_msg(event, lambda: self.jx3api.fubengjilu(server,name))
-
     async def  diaoluo(self, event: AstrMessageEvent, name: str,  server: str = "", limit: str = "20",):
         """ 掉落 物品 服务器 数量 """
         return await self.T2I_image_msg(event, lambda: self.jx3api.diaoluo(name, server, limit))
+
+    async def  fuben_diaoluo(self, event: AstrMessageEvent, name: str = "", boss: str = ""):
+        """ 副本掉落 [副本名称] [BOSS名称] """
+        return await self.T2I_image_msg(
+            event,
+            lambda: self.jx3api.raid_rewards(name, boss),
+        )
+
+    async def  moniheiben(self, event: AstrMessageEvent, name: str = "", boss: str = ""):
+        """ 模拟黑本 [副本名称] [BOSS名称] """
+        # 图片默认缓存时间为 0（见 cache._NO_CACHE_IMAGE_DEFAULTS），无需在此禁用缓存。
+        return await self.T2I_image_msg(
+            event,
+            lambda: self.jx3api.raid_simulate(name, boss),
+        )
+
+    async def  miaoshang(self, event: AstrMessageEvent, floor: int = 1):
+        """ 秒伤 层数 """
+        return await self.T2I_image_msg(event, lambda: self.jx3api.miaoshang(floor))
 
 
     async def  hong(self, event: AstrMessageEvent, kungfu: str):
