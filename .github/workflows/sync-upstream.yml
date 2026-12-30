@@ -17,31 +17,47 @@ jobs:
     if: github.repository == 'Ezily-y/astrbot_plugin_jx3'
     runs-on: ubuntu-latest
     steps:
-      - name: Open or refresh the upstream pull request
+      - name: Propose one upstream snapshot at a time
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          BRANCH: sync/upstream
           UPSTREAM: qsc20001102/astrbot_plugin_jx3
         run: |
           set -euo pipefail
+          report() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
           sha=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
-          ahead=$(gh api "repos/$REPO/compare/main...$sha" --jq .ahead_by)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/$REPO/compare/main...$sha?per_page=1" --jq .ahead_by)
+          [[ "$ahead" =~ ^[0-9]+$ ]]
           if [[ "$ahead" == 0 ]]; then
-            echo "main already contains $sha"
+            report "main already contains $sha"
             exit 0
           fi
 
-          refs=$(gh api "repos/$REPO/git/matching-refs/heads/$BRANCH")
-          if jq -e --arg ref "refs/heads/$BRANCH" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
-            gh api -X POST "repos/$REPO/merges" -f base="$BRANCH" -f head="$sha" >/dev/null
-          else
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$sha" >/dev/null
+          # Never merge into a previous sync branch or overwrite a manual resolution.
+          branch="sync/upstream-$sha"
+          pending=$(gh pr list -R "$REPO" --base main --state open --limit 100 --json headRefName,isCrossRepository,url --jq '
+            [.[] | select(.isCrossRepository == false and (.headRefName | startswith("sync/upstream-")))][0].url // empty')
+          if [[ -n "$pending" ]]; then
+            report "Waiting for review or conflict resolution: $pending"
+            exit 0
+          fi
+          previous=$(gh pr list -R "$REPO" --base main --head "$branch" --state all --json url --jq '.[0].url // empty')
+          if [[ -n "$previous" ]]; then
+            report "Already proposed $sha: $previous"
+            exit 0
           fi
 
-          number=$(gh pr list -R "$REPO" --base main --head "$BRANCH" --state open --json number --jq '.[0].number')
-          if [[ -z "$number" ]]; then
-            gh pr create -R "$REPO" --draft --base main --head "$BRANCH" --title '同步剑网三查询插件上游更新' --body '来源为 qsc20001102/astrbot_plugin_jx3 的 main 分支。请核对冲突、维护分支功能与安装地址后，使用合并提交保留上游历史。'
-          else
-            echo "Updated PR #$number"
+          # Recover if branch creation succeeded but PR creation was interrupted.
+          existing=$(gh api "repos/$REPO/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"refs/heads/$branch\") | .object.sha")
+          if [[ -z "$existing" ]]; then
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" >/dev/null
+          elif [[ "$existing" != "$sha" ]]; then
+            report "Branch $branch has manual changes. Review it before opening a PR."
+            exit 0
           fi
+
+          url=$(gh pr create -R "$REPO" --draft --base main --head "$branch" \
+            --title "同步剑网三查询插件上游更新 (${sha:0:7})" \
+            --body "来源为 $UPSTREAM 的 $sha。请在此分支解决冲突，核对本地渲染、团队聚焦、会话共享、功能说明注入与维护仓库地址，使用合并提交保留上游历史。")
+          report "Created draft: $url"
