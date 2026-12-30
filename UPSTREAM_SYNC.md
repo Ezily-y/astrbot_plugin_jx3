@@ -52,3 +52,9 @@ Fork 仓库页面的 **Sync fork → Update branch** 可用于简单同步；出
 GitHub 官方说明：[同步 Fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/syncing-a-fork)、[配置 upstream](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/configuring-a-remote-repository-for-a-fork)。
 
 也可以直接让 Codex“同步这个插件的上游更新，保留本地渲染、团队聚焦、会话共享和功能说明注入”。同步时应按提交与冲突内容合并，避免直接复制上游目录覆盖维护分支。
+
+## 自动同步
+
+每 6 小时检查一次。发现新提交时，从上游提交创建独立的 `sync/upstream-<完整 SHA>` 分支和草稿 PR。冲突在 PR 页面显示，不再由定时任务尝试合并。处理冲突时在该分支合入维护版 main，保留定制改动并测试，再以合并提交方式合入 main。
+
+同一时间只保留一个待审的自动同步 PR。处理完后，下一次检查会提议最新版本。主动关闭的同一版本不会反复开单，需要时可重新打开原 PR。查询、权限和网络错误仍会使任务失败。
